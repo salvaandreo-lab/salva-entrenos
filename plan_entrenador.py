@@ -81,6 +81,8 @@ class GoogleDocTableParser(HTMLParser):
 def generar_titulo_amigable(texto_plan: str) -> str:
     """Genera un título corto y representativo a partir de la descripción del entrenador."""
     t = texto_plan.strip()
+    # Ignorar encabezados genéricos como "Todo Seguido" para priorizar el contenido real (series, rodaje, etc.)
+    t = re.sub(r'[“"]?\btodo\s+seguido\b[”"]?', '', t, flags=re.IGNORECASE).strip()
     # Separar con espacios zonas como @z1, @z2 para evitar que se peguen a números
     t = re.sub(r'(@z\d+)', r'\1 ', t)
     t = re.sub(r'([A-Za-z]+)(\d+x\d+)', r'\1 \2', t)
