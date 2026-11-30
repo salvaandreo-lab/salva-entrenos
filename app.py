@@ -3055,7 +3055,8 @@ with tab_series:
         rows_counts = database.ejecutar_consulta_sql(q_dist_counts, (usuario_id,))
         dist_counts = {}
         for r in rows_counts:
-            dist_counts[r["dk"]] = dist_counts.get(r["dk"], 0) + 1
+            if r.get("dk"):
+                dist_counts[r["dk"]] = dist_counts.get(r["dk"], 0) + 1
 
         # Selección inteligente:
         # 1. Si hoy había series prescritas en el plan del atleta y hay datos, preseleccionar esa distancia
@@ -3088,7 +3089,7 @@ with tab_series:
                 ORDER BY e.fecha DESC
                 LIMIT 1
             """, (usuario_id,))
-            if ult_serie_raw:
+            if ult_serie_raw and "distancia_m" in ult_serie_raw[0]:
                 d_ult_m = ult_serie_raw[0]["distancia_m"]
                 for dk, (dmin, dmax) in distancia_opciones.items():
                     if dmin <= d_ult_m <= dmax:
@@ -3137,7 +3138,7 @@ with tab_series:
     # Filtrar estrictamente solo sesiones de series reales (respetando la regla del entrenador y descartando carreras/rodajes)
     sesiones_series = [
         s for s in sesiones_series_raw
-        if es_sesion_series_real(s["id"], s["fecha"], s["titulo"], s.get("notas_entrenador", ""), comparativa_plan)
+        if "id" in s and es_sesion_series_real(s["id"], s["fecha"], s["titulo"], s.get("notas_entrenador", ""), comparativa_plan)
     ]
 
     if sesiones_series:
@@ -3164,7 +3165,10 @@ with tab_series:
         WHERE entrenamiento_id = {sesion_id} AND distancia_m BETWEEN {d_min} AND {d_max} {pace_filter_laps}
         ORDER BY lap_numero ASC
         """
-        laps_series_raw = database.ejecutar_consulta_sql(query_laps)
+        laps_series_raw = [
+            l for l in database.ejecutar_consulta_sql(query_laps)
+            if isinstance(l, dict) and "tiempo_s" in l and l["tiempo_s"] is not None
+        ]
 
         if laps_series_raw:
             df_laps_s = pd.DataFrame(laps_series_raw)
@@ -3246,7 +3250,10 @@ with tab_series:
               )
             ORDER BY lap_numero ASC
             """
-            otras_series_laps = database.ejecutar_consulta_sql(query_otras_laps)
+            otras_series_laps = [
+                l for l in database.ejecutar_consulta_sql(query_otras_laps)
+                if isinstance(l, dict) and "lap_numero" in l
+            ]
             if otras_series_laps:
                 otras_txt = " · ".join([f"**Vuelta #{l['lap_numero']}**: {int(round(l['distancia_m']))}m en **{l['tiempo_formateado']}** (@{l['ritmo_minkm']} min/km)" for l in otras_series_laps])
                 st.info(f"⚡ **Serie(s) combinada(s) adicional(es) en esta misma sesión:** {otras_txt}")
@@ -3298,7 +3305,10 @@ with tab_series:
                 ORDER BY e.fecha DESC
                 LIMIT 20
             """
-            ses_splits = database.ejecutar_consulta_sql(query_splits_disp, (usuario_id,))
+            ses_splits = [
+                s for s in database.ejecutar_consulta_sql(query_splits_disp, (usuario_id,))
+                if isinstance(s, dict) and "id" in s
+            ]
             if ses_splits:
                 st.markdown("---")
                 st.markdown("#### 🏃 O bien, consulta el parcial de 1.000m (Km a Km) de tus carreras:")
@@ -3306,10 +3316,13 @@ with tab_series:
                 sel_split_ses = st.selectbox("🔽 Seleccionar sesión para ver parciales de 1.000m:", opc_splits, key="sel_split_1k")
                 if sel_split_ses:
                     s_id = int(sel_split_ses.split(" | ")[0])
-                    splits_raw = database.ejecutar_consulta_sql(
-                        "SELECT km_numero, distancia_m, tiempo_formateado, ritmo_minkm, fc_media, fc_max FROM entrenamientos_splits_km WHERE entrenamiento_id = ? ORDER BY km_numero ASC",
-                        (s_id,)
-                    )
+                    splits_raw = [
+                        sp for sp in database.ejecutar_consulta_sql(
+                            "SELECT km_numero, distancia_m, tiempo_formateado, ritmo_minkm, fc_media, fc_max FROM entrenamientos_splits_km WHERE entrenamiento_id = ? ORDER BY km_numero ASC",
+                            (s_id,)
+                        )
+                        if isinstance(sp, dict) and "km_numero" in sp
+                    ]
                     if splits_raw:
                         df_sp = pd.DataFrame(splits_raw)
                         st.dataframe(df_sp.rename(columns={
