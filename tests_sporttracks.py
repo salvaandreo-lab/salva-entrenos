@@ -383,6 +383,8 @@ def test_08_coros_gzip_laps_y_series_miles():
         '5kms @z1\n10x400 rec 1’\n@Ritmo Carrera\n2kms z1'
     ) == "Series 10x400 (Rec 1’)"
     assert plan_entrenador.generar_titulo_amigable('“SAN SILVESTRE LA BRUJA”') == "SAN SILVESTRE LA BRUJA"
+    src_db = _leer_archivo("database.py")
+    assert "timeout=" in src_db and '"tiempo_s" in l' in src_app
 
 
 def main():
