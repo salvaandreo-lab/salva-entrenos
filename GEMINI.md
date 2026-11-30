@@ -33,14 +33,8 @@ Este documento define las reglas estrictas de arquitectura, buenas prácticas y 
 * **Peligro de sangría Markdown:** CommonMark interpreta cualquier línea con 4 o más espacios de sangría dentro de un bloque HTML como un bloque de código indentado (`<pre><code>`).
 * **PROHIBIDO:** Dejar sangrías o saltos de línea con espacios dentro de cadenas multilínea con variables de texto (por ejemplo, `{entreno_hoy['titulo']}`).
 * **Patrón correcto:**
-  * Generar HTML en cadenas contiguas compactas:
-    ```python
-    st.markdown(
-        f'<div style="...">{variable}</div>',
-        unsafe_allow_html=True
-    )
-    ```
-  * O bien aplicar siempre `textwrap.dedent(f"""...""").strip()` asegurando que ninguna línea interior tenga más de 0 espacios relativos.
+  * Generar HTML en cadenas contiguas compactas o limpiar sangrías y líneas vacías (`"\n".join(l.strip() for l in html.splitlines() if l.strip())`, nunca dejar `{variable}` vacía en su propia línea indentada dentro de HTML).
+  * O bien aplicar siempre `textwrap.dedent(f"""...""").strip()` asegurando que ninguna línea interior tenga más de 0 espacios relativos y sin líneas en blanco.
 
 ---
 
