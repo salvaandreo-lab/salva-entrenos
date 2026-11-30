@@ -1341,9 +1341,11 @@ def render_tab_home_atleta():
 
     def es_competicion_real(p):
         texto = (p.get("titulo_sugerido", "") + " " + p.get("plan_descripcion", "") + " " + p.get("descripcion", "")).lower()
-        if any(k in texto for k in ["rodaje", "series", "descanso", "fuerza", "long run", "tabla", "calentamiento"]):
+        if p.get("es_series") or re.search(r'\b\d+\s*x\s*\d+', texto):
             return False
-        if any(k in texto for k in ["maratón", "maraton", "media maratón", "media maraton", "competición", "competicion", "dorsal", "campeonato", "cross", "trail"]):
+        if any(k in texto for k in ["rodaje", "series", "descanso", "fuerza", "long run", "tabla", "calentamiento", "todo seguido", "ritmo maratón", "ritmo maraton", "ritmo carrera"]):
+            return False
+        if any(k in texto for k in ["maratón", "maraton", "media maratón", "media maraton", "san silvestre", "competición", "competicion", "dorsal", "campeonato", "cross", "trail"]):
             return True
         if "carrera" in texto and "rodaje" not in texto:
             return True
@@ -1548,9 +1550,13 @@ def render_tab_home_atleta():
 
     c_es1, c_es2, c_es3 = st.columns(3)
     
+    def _render_card_html(html_str: str):
+        """Elimina sangrías y líneas vacías para evitar bloques <pre><code> en CommonMark."""
+        st.markdown("\n".join(l.strip() for l in html_str.splitlines() if l.strip()), unsafe_allow_html=True)
+
     with c_es1:
         if ultimo_entreno_raw:
-            st.markdown(f"""
+            _render_card_html(f"""
             <div class="garmin-card" style="padding: 16px; margin-bottom: 14px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                     <span style="font-size: 11px; font-weight: 700; color: #64748B; text-transform: uppercase;">🏃 Último Entreno</span>
@@ -1576,9 +1582,9 @@ def render_tab_home_atleta():
                     </div>
                 </div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
         else:
-            st.markdown("""
+            _render_card_html("""
             <div class="garmin-card" style="padding: 16px; margin-bottom: 14px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                     <span style="font-size: 11px; font-weight: 700; color: #64748B; text-transform: uppercase;">🏃 Último Entreno</span>
@@ -1597,11 +1603,11 @@ def render_tab_home_atleta():
                     Sincroniza Garmin, Coros o Strava para ver tus ritmos.
                 </div>
             </div>
-            """, unsafe_allow_html=True)
-        
+            """)
+
     with c_es2:
         if hay_competicion or (not hay_competicion and domingos_futuros):
-            st.markdown(f"""
+            _render_card_html(f"""
             <div class="garmin-card" style="padding: 16px; margin-bottom: 14px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                     <span style="font-size: 11px; font-weight: 700; color: #64748B; text-transform: uppercase;">🎯 Próxima Competición</span>
@@ -1627,9 +1633,9 @@ def render_tab_home_atleta():
                     </div>
                 </div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
         else:
-            st.markdown("""
+            _render_card_html("""
             <div class="garmin-card" style="padding: 16px; margin-bottom: 14px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                     <span style="font-size: 11px; font-weight: 700; color: #64748B; text-transform: uppercase;">🎯 Próxima Competición</span>
@@ -1647,11 +1653,11 @@ def render_tab_home_atleta():
                     Asigna tu Google Doc en Personal para ver tu calendario.
                 </div>
             </div>
-            """, unsafe_allow_html=True)
-        
+            """)
+
     with c_es3:
         if hay_series:
-            st.markdown(f"""
+            _render_card_html(f"""
             <div class="garmin-card" style="padding: 16px; margin-bottom: 14px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                     <span style="font-size: 11px; font-weight: 700; color: #64748B; text-transform: uppercase;">⚡ Último Día de Series</span>
@@ -1677,9 +1683,9 @@ def render_tab_home_atleta():
                     </div>
                 </div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
         else:
-            st.markdown("""
+            _render_card_html("""
             <div class="garmin-card" style="padding: 16px; margin-bottom: 14px;">
                 <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px;">
                     <span style="font-size: 11px; font-weight: 700; color: #64748B; text-transform: uppercase;">⚡ Último Día de Series</span>
@@ -1697,7 +1703,7 @@ def render_tab_home_atleta():
                     No hay sesiones de series registradas para este atleta.
                 </div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
 
     # 2. "En primer plano" (In Focus)
     st.markdown("<div style='margin-top: 10px; margin-bottom: 8px; font-size: 13px; font-weight: 700; color: #64748B; text-transform: uppercase; letter-spacing: 0.8px;'>🎯 En Primer Plano</div>", unsafe_allow_html=True)
