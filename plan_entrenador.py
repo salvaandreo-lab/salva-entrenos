@@ -85,9 +85,17 @@ def generar_titulo_amigable(texto_plan: str) -> str:
     t = re.sub(r'(@z\d+)', r'\1 ', t)
     t = re.sub(r'([A-Za-z]+)(\d+x\d+)', r'\1 \2', t)
 
-    # Caso competición
-    if "MEDIA MARATÓN" in t.upper() or "MARATÓN" in t.upper() or "CARRERA" in t.upper():
-        match_carrera = re.search(r'“?([A-ZÁÉÍÓÚ\s]+MARATÓN[A-ZÁÉÍÓÚ\s]*)”?|“([^”]+)”', t, re.IGNORECASE)
+    # Caso competición real (descartar sesiones de series/rodajes que mencionan @Ritmo Maratón o @Ritmo Carrera)
+    es_sesion_con_series = bool(re.search(r'\b\d+\s*x\s*\d+', t, re.IGNORECASE))
+    es_ref_ritmo = bool(re.search(r'@?\s*ritmo\s+(?:de\s+)?(?:marat[oó]n|media|carrera)', t, re.IGNORECASE))
+    if not es_sesion_con_series and not es_ref_ritmo and any(
+        k in t.upper() for k in ("MEDIA MARATÓN", "MARATÓN", "CARRERA", "SAN SILVESTRE", "COMPETICIÓN")
+    ):
+        match_carrera = re.search(
+            r'“?([A-ZÁÉÍÓÚÑ\s]*(?:MARATÓN|SAN SILVESTRE)[A-ZÁÉÍÓÚÑ\s]*)”?|“([^”]+)”',
+            t,
+            re.IGNORECASE,
+        )
         if match_carrera:
             return (match_carrera.group(1) or match_carrera.group(2)).strip().strip('“”"')
         return "Competición"
@@ -221,7 +229,13 @@ def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: int =
                     or "test" in texto_entreno.lower()
                     or "control" in texto_entreno.lower()
                 )
-                es_carrera = "maratón" in texto_entreno.lower() or "carrera" in texto_entreno.lower()
+                t_low = texto_entreno.lower()
+                es_ref_ritmo_carrera = bool(re.search(r'@?\s*ritmo\s+(?:de\s+)?(?:marat[oó]n|media|carrera)', t_low))
+                es_carrera = (
+                    not es_series
+                    and not es_ref_ritmo_carrera
+                    and any(k in t_low for k in ("maratón", "maraton", "carrera", "san silvestre", "competición", "competicion"))
+                )
 
                 plan_dias.append({
                     "fecha": fecha_str,
