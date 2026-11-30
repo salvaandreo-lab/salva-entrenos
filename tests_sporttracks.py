@@ -378,6 +378,7 @@ def test_08_coros_gzip_laps_y_series_miles():
     assert plan_entrenador.generar_titulo_amigable(
         '“Todo Seguido”\n5kms @z1\n6x1600 Rec 400m\n@Ritmo Maratón\n3kms z1'
     ) == "Series 6x1600 (Rec 400)"
+    assert plan_entrenador.generar_titulo_amigable('“Todo Seguido”\n12kms @z1') == "Rodaje 12 kms"
     assert plan_entrenador.generar_titulo_amigable(
         '5kms @z1\n10x400 rec 1’\n@Ritmo Carrera\n2kms z1'
     ) == "Series 10x400 (Rec 1’)"
