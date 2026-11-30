@@ -373,6 +373,16 @@ def test_08_coros_gzip_laps_y_series_miles():
     src_coros = _leer_archivo("coros_sync.py")
     assert "solo_recientes=(not es_modo_historial)" in src_coros
 
+    # 5. HTML de tarjetas Inicio sin sangría/líneas vacías y series con "@Ritmo Maratón" no son Competición
+    assert "_render_card_html(" in src_app and "todo seguido" in src_app
+    assert plan_entrenador.generar_titulo_amigable(
+        '“Todo Seguido”\n5kms @z1\n6x1600 Rec 400m\n@Ritmo Maratón\n3kms z1'
+    ) == "Series 6x1600 (Rec 400)"
+    assert plan_entrenador.generar_titulo_amigable(
+        '5kms @z1\n10x400 rec 1’\n@Ritmo Carrera\n2kms z1'
+    ) == "Series 10x400 (Rec 1’)"
+    assert plan_entrenador.generar_titulo_amigable('“SAN SILVESTRE LA BRUJA”') == "SAN SILVESTRE LA BRUJA"
+
 
 def main():
     tests = [
