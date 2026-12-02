@@ -1,6 +1,7 @@
 import sqlite3
 import os
 import json
+import shutil
 from datetime import date, timedelta, datetime
 from typing import List, Dict, Any, Optional, Tuple
 
@@ -9,6 +10,7 @@ DB_PATH = os.path.join(os.path.dirname(__file__), "sporttracks.db")
 def get_connection():
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
     conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON")
     return conn
 
 def init_db():
@@ -58,8 +60,9 @@ def init_db():
         calorias INTEGER,
         ubicacion TEXT,
         notas_entrenador TEXT,
-        fit_hash TEXT UNIQUE,
-        FOREIGN KEY (usuario_id) REFERENCES usuarios(id)
+        fit_hash TEXT,
+        FOREIGN KEY (usuario_id) REFERENCES usuarios(id),
+        UNIQUE(usuario_id, fit_hash)
     )
     """)
 
@@ -69,6 +72,50 @@ def init_db():
     if "usuario_id" not in columns:
         cursor.execute("ALTER TABLE entrenamientos ADD COLUMN usuario_id INTEGER DEFAULT 1")
         cursor.execute("UPDATE entrenamientos SET usuario_id = 1 WHERE usuario_id IS NULL")
+
+    # Migración única de fit_hash UNIQUE global -> UNIQUE(usuario_id, fit_hash) para aislar entre atletas
+    row_sql_e = cursor.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='entrenamientos'").fetchone()
+    if row_sql_e and row_sql_e[0] and "fit_hash TEXT UNIQUE" in row_sql_e[0]:
+        cursor.execute("PRAGMA foreign_keys = OFF")
+        cursor.execute("BEGIN TRANSACTION")
+        cursor.execute("""
+        CREATE TABLE entrenamientos_mig (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            usuario_id INTEGER DEFAULT 1,
+            fecha TEXT NOT NULL,
+            titulo TEXT,
+            deporte TEXT DEFAULT 'running',
+            distancia_km REAL,
+            tiempo_total_s INTEGER,
+            tiempo_formateado TEXT,
+            ritmo_medio_minkm TEXT,
+            fc_media INTEGER,
+            fc_max INTEGER,
+            cadencia_media INTEGER,
+            calorias INTEGER,
+            ubicacion TEXT,
+            notas_entrenador TEXT,
+            fit_hash TEXT,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id),
+            UNIQUE(usuario_id, fit_hash)
+        )
+        """)
+        cursor.execute("""
+        INSERT INTO entrenamientos_mig (
+            id, usuario_id, fecha, titulo, deporte, distancia_km, tiempo_total_s,
+            tiempo_formateado, ritmo_medio_minkm, fc_media, fc_max,
+            cadencia_media, calorias, ubicacion, notas_entrenador, fit_hash
+        )
+        SELECT
+            id, COALESCE(usuario_id, 1), fecha, titulo, deporte, distancia_km, tiempo_total_s,
+            tiempo_formateado, ritmo_medio_minkm, fc_media, fc_max,
+            cadencia_media, calorias, ubicacion, notas_entrenador, fit_hash
+        FROM entrenamientos
+        """)
+        cursor.execute("DROP TABLE entrenamientos")
+        cursor.execute("ALTER TABLE entrenamientos_mig RENAME TO entrenamientos")
+        cursor.execute("COMMIT")
+        cursor.execute("PRAGMA foreign_keys = ON")
 
     # 3. Tabla de laps / series detalladas
     cursor.execute("""
@@ -120,30 +167,30 @@ def init_db():
     )
     """)
 
-    # 6. Usuarios iniciales del Team Ardil si la tabla está vacía
+    # 6. Usuarios iniciales del Team Ardil si la tabla está vacía (Míster id=2 primero por FK entrenador_id)
     cursor.execute("SELECT COUNT(*) FROM usuarios")
     if cursor.fetchone()[0] == 0:
         usuarios_seed = [
-            (1, 'Salva Andreo', 'salva', 'admin', 2, 'salva@teamardil.com', 'SA', 'https://docs.google.com/document/d/1rUeBFG0vL3ZaOXP5nxQKOPA5MVtfr_NuQWOWZ51VodM/edit?usp=sharing'),
-            (2, 'Míster (Team Ardil)', 'mister', 'entrenador', None, 'mister@teamardil.com', 'TA', None),
-            (3, 'Atleta Compañero', 'amigo', 'atleta', 2, 'amigo@teamardil.com', 'AC', None),
-            (4, 'Jose Ángel', 'joseangel', 'atleta', 2, 'joseangel@teamardil.com', 'JA', 'https://docs.google.com/document/d/1FrB3aRO878XL7rPsc2T8oS4J-L3qIYemlldzFGnbuj4/edit?tab=t.0#heading=h.wfb0fq8xptvj')
+            (2, 'Míster (Team Ardil)', 'mister', 'entrenador', None, 'mister@teamardil.com', 'TA', None, 'garmin'),
+            (1, 'Salva Andreo', 'salva', 'admin', 2, 'salva@teamardil.com', 'SA', 'https://docs.google.com/document/d/1rUeBFG0vL3ZaOXP5nxQKOPA5MVtfr_NuQWOWZ51VodM/edit?usp=sharing', 'garmin'),
+            (3, 'Atleta Compañero', 'amigo', 'atleta', 2, 'amigo@teamardil.com', 'AC', None, 'garmin'),
+            (4, 'Jose Ángel', 'joseangel', 'atleta', 2, 'joseangel@teamardil.com', 'JA', 'https://docs.google.com/document/d/1FrB3aRO878XL7rPsc2T8oS4J-L3qIYemlldzFGnbuj4/edit?tab=t.0#heading=h.wfb0fq8xptvj', 'coros')
         ]
         cursor.executemany("""
-        INSERT INTO usuarios (id, nombre, alias, rol, entrenador_id, email, avatar, doc_plan_url)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        INSERT INTO usuarios (id, nombre, alias, rol, entrenador_id, email, avatar, doc_plan_url, plataforma_principal)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, usuarios_seed)
 
-    # Cada atleta tiene su PROPIO documento oficial del entrenador (estrictamente aislados e independientes)
+    # Solo inicializar URL por defecto si el atleta correspondiente aún no tiene planning asignado (nunca pisar por id=8)
     cursor.execute("""
-    UPDATE usuarios 
+    UPDATE usuarios
     SET doc_plan_url = 'https://docs.google.com/document/d/1FrB3aRO878XL7rPsc2T8oS4J-L3qIYemlldzFGnbuj4/edit?tab=t.0#heading=h.wfb0fq8xptvj'
-    WHERE id = 8 OR alias = 'joseangel'
+    WHERE alias = 'joseangel' AND (doc_plan_url IS NULL OR doc_plan_url = '')
     """)
     cursor.execute("""
-    UPDATE usuarios 
+    UPDATE usuarios
     SET doc_plan_url = 'https://docs.google.com/document/d/1rUeBFG0vL3ZaOXP5nxQKOPA5MVtfr_NuQWOWZ51VodM/edit?usp=sharing'
-    WHERE id = 1 OR alias = 'salva'
+    WHERE alias = 'salva' AND (doc_plan_url IS NULL OR doc_plan_url = '')
     """)
 
     conn.commit()
@@ -191,106 +238,62 @@ def crear_o_actualizar_usuario(nombre: str, alias: str, rol: str = "atleta", ent
     conn = get_connection()
     cursor = conn.cursor()
     alias_clean = alias.lower().strip()
-
-    # Sanitizar doc_plan_url: solo se considera nueva URL válida si no está vacía y empieza por http
+    limpiar_doc = isinstance(doc_plan_url, str) and doc_plan_url.strip() == ""
     doc_url_valida = doc_plan_url.strip() if (doc_plan_url and isinstance(doc_plan_url, str) and doc_plan_url.strip().startswith("http")) else None
 
-    if usuario_id:
-        if doc_url_valida:
-            if plataforma_principal:
-                cursor.execute("""
-                UPDATE usuarios SET
-                    nombre = ?,
-                    alias = ?,
-                    rol = ?,
-                    entrenador_id = ?,
-                    email = ?,
-                    avatar = ?,
-                    doc_plan_url = ?,
-                    plataforma_principal = ?
-                WHERE id = ?
-                """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, doc_url_valida, plataforma_principal.lower().strip(), usuario_id))
+    try:
+        if usuario_id:
+            if doc_url_valida or limpiar_doc:
+                val_doc = doc_url_valida if doc_url_valida else None
+                if plataforma_principal:
+                    cursor.execute("""
+                    UPDATE usuarios SET
+                        nombre = ?, alias = ?, rol = ?, entrenador_id = ?,
+                        email = ?, avatar = ?, doc_plan_url = ?, plataforma_principal = ?
+                    WHERE id = ?
+                    """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, val_doc, plataforma_principal.lower().strip(), usuario_id))
+                else:
+                    cursor.execute("""
+                    UPDATE usuarios SET
+                        nombre = ?, alias = ?, rol = ?, entrenador_id = ?,
+                        email = ?, avatar = ?, doc_plan_url = ?
+                    WHERE id = ?
+                    """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, val_doc, usuario_id))
             else:
-                cursor.execute("""
-                UPDATE usuarios SET
-                    nombre = ?,
-                    alias = ?,
-                    rol = ?,
-                    entrenador_id = ?,
-                    email = ?,
-                    avatar = ?,
-                    doc_plan_url = ?
-                WHERE id = ?
-                """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, doc_url_valida, usuario_id))
-        else:
-            if plataforma_principal:
-                cursor.execute("""
-                UPDATE usuarios SET
-                    nombre = ?,
-                    alias = ?,
-                    rol = ?,
-                    entrenador_id = ?,
-                    email = ?,
-                    avatar = ?,
-                    plataforma_principal = ?
-                WHERE id = ?
-                """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, plataforma_principal.lower().strip(), usuario_id))
-            else:
-                cursor.execute("""
-                UPDATE usuarios SET
-                    nombre = ?,
-                    alias = ?,
-                    rol = ?,
-                    entrenador_id = ?,
-                    email = ?,
-                    avatar = ?
-                WHERE id = ?
-                """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, usuario_id))
-        conn.commit()
-        conn.close()
-        if sync_remoto:
-            persistir_base_datos(f"Actualizado atleta '{nombre}' [skip ci]")
-        return usuario_id
+                if plataforma_principal:
+                    cursor.execute("""
+                    UPDATE usuarios SET
+                        nombre = ?, alias = ?, rol = ?, entrenador_id = ?,
+                        email = ?, avatar = ?, plataforma_principal = ?
+                    WHERE id = ?
+                    """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, plataforma_principal.lower().strip(), usuario_id))
+                else:
+                    cursor.execute("""
+                    UPDATE usuarios SET
+                        nombre = ?, alias = ?, rol = ?, entrenador_id = ?,
+                        email = ?, avatar = ?
+                    WHERE id = ?
+                    """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, usuario_id))
+            conn.commit()
+            if sync_remoto:
+                persistir_base_datos(f"Actualizado atleta '{nombre}' [skip ci]")
+            return usuario_id
 
-    # Si es alta nueva, prevenir sobrescribir el alias protegido de Salva
-    if alias_clean == "salva":
-        cursor.execute("SELECT id FROM usuarios WHERE alias = 'salva'")
-        row = cursor.fetchone()
-        conn.close()
-        return row[0] if row else 1
+        # En alta nueva, rechazar cualquier colisión con un alias existente (evita secuestrar perfiles)
+        cursor.execute("SELECT id FROM usuarios WHERE alias = ?", (alias_clean,))
+        if cursor.fetchone():
+            raise ValueError(f"El alias '{alias_clean}' ya está en uso por otro usuario.")
 
-    # Comprobar si ya existe por alias para actualizarlo preservando doc_plan_url
-    cursor.execute("SELECT id, doc_plan_url, plataforma_principal FROM usuarios WHERE alias = ?", (alias_clean,))
-    existente = cursor.fetchone()
-    if existente:
-        uid_existente, url_existente, plat_existente = existente[0], existente[1], (existente[2] if len(existente) > 2 else "garmin")
-        url_final = doc_url_valida or url_existente
-        plat_final = plataforma_principal.lower().strip() if plataforma_principal else (plat_existente or "garmin")
+        plat_def = plataforma_principal.lower().strip() if plataforma_principal else ("coros" if "jose" in alias_clean else "garmin")
         cursor.execute("""
-        UPDATE usuarios SET
-            nombre = ?,
-            rol = ?,
-            entrenador_id = ?,
-            email = ?,
-            avatar = ?,
-            doc_plan_url = ?,
-            plataforma_principal = ?
-        WHERE id = ?
-        """, (nombre.strip(), rol, entrenador_id, email, avatar, url_final, plat_final, uid_existente))
+        INSERT INTO usuarios (nombre, alias, rol, entrenador_id, email, avatar, doc_plan_url, plataforma_principal)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, doc_url_valida, plat_def))
         conn.commit()
+        uid = cursor.lastrowid
+    finally:
         conn.close()
-        if sync_remoto:
-            persistir_base_datos(f"Actualizado atleta '{nombre}' [skip ci]")
-        return uid_existente
 
-    plat_def = plataforma_principal.lower().strip() if plataforma_principal else ("coros" if "jose" in alias_clean else "garmin")
-    cursor.execute("""
-    INSERT INTO usuarios (nombre, alias, rol, entrenador_id, email, avatar, doc_plan_url, plataforma_principal)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-    """, (nombre.strip(), alias_clean, rol, entrenador_id, email, avatar, doc_url_valida, plat_def))
-    conn.commit()
-    uid = cursor.lastrowid
-    conn.close()
     if sync_remoto:
         persistir_base_datos(f"Alta permanente de atleta '{nombre}' [skip ci]")
     return uid
@@ -346,15 +349,36 @@ def eliminar_sesion_plataforma(usuario_id: int, plataforma: str) -> bool:
         return False
 
 def eliminar_usuario(usuario_id: int) -> bool:
-    """Elimina un atleta (excepto Salva y el Míster) y sus datos asociados."""
+    """Elimina un atleta (excepto Salva y el Míster), sus entrenos, laps, splits y sesiones/tokens."""
     if usuario_id in (1, 2):
         return False
     conn = get_connection()
-    cursor = conn.cursor()
-    cursor.execute("DELETE FROM entrenamientos WHERE usuario_id = ?", (usuario_id,))
-    cursor.execute("DELETE FROM usuarios WHERE id = ?", (usuario_id,))
-    conn.commit()
-    conn.close()
+    try:
+        cursor = conn.cursor()
+        cursor.execute("DELETE FROM series_laps WHERE entrenamiento_id IN (SELECT id FROM entrenamientos WHERE usuario_id = ?)", (usuario_id,))
+        cursor.execute("DELETE FROM entrenamientos_splits_km WHERE entrenamiento_id IN (SELECT id FROM entrenamientos WHERE usuario_id = ?)", (usuario_id,))
+        cursor.execute("DELETE FROM sesiones_plataformas WHERE usuario_id = ?", (usuario_id,))
+        cursor.execute("DELETE FROM entrenamientos WHERE usuario_id = ?", (usuario_id,))
+        cursor.execute("DELETE FROM usuarios WHERE id = ?", (usuario_id,))
+        conn.commit()
+    finally:
+        conn.close()
+
+    base_dir = os.path.dirname(__file__)
+    for p_dir in [os.path.join(base_dir, ".garmin_tokens", f"u{usuario_id}")]:
+        if os.path.isdir(p_dir):
+            shutil.rmtree(p_dir, ignore_errors=True)
+    for p_file in [
+        os.path.join(base_dir, ".garmin_tokens", f"garmin_tokens_u{usuario_id}.json"),
+        os.path.join(base_dir, ".coros_tokens", f"coros_tokens_u{usuario_id}.json"),
+        os.path.join(base_dir, ".strava_tokens", f"strava_tokens_u{usuario_id}.json"),
+    ]:
+        if os.path.isfile(p_file):
+            try:
+                os.remove(p_file)
+            except Exception:
+                pass
+
     persistir_base_datos(f"Eliminado atleta id {usuario_id} [skip ci]")
     return True
 
@@ -367,16 +391,17 @@ def guardar_entrenamiento(datos_entreno: Dict[str, Any], laps: List[Dict[str, An
         f_hash = datos_entreno.get("fit_hash")
         fecha = datos_entreno.get("fecha")
         if f_hash:
-            act_base_id = f_hash.split("_")[-1] if "_" in f_hash else f_hash
-            if act_base_id and len(act_base_id.strip()) >= 3:
+            act_base_id = f_hash.split("_")[-1] if "_" in f_hash else ""
+            pref = f_hash.split("_")[0] if "_" in f_hash else ""
+            if pref in ("garmin", "coros", "strava") and act_base_id and len(act_base_id.strip()) >= 3:
                 cursor.execute(
-                    "SELECT id FROM entrenamientos WHERE usuario_id = ? AND (fit_hash = ? OR fit_hash LIKE ? OR fecha = ?)",
-                    (usuario_id, f_hash, f"%_{act_base_id}", fecha)
+                    "SELECT id FROM entrenamientos WHERE usuario_id = ? AND (fit_hash = ? OR fit_hash = ?)",
+                    (usuario_id, f_hash, f"{pref}_{act_base_id}")
                 )
             else:
                 cursor.execute(
-                    "SELECT id FROM entrenamientos WHERE usuario_id = ? AND (fit_hash = ? OR fecha = ?)",
-                    (usuario_id, f_hash, fecha)
+                    "SELECT id FROM entrenamientos WHERE usuario_id = ? AND fit_hash = ?",
+                    (usuario_id, f_hash)
                 )
             if cursor.fetchone():
                 return None
@@ -470,7 +495,7 @@ def obtener_resumen_estadisticas(usuario_id: Optional[int] = None) -> Dict[str, 
     }
 
 def ejecutar_consulta_sql(query: str, params: tuple = ()) -> List[Dict[str, Any]]:
-    """Ejecuta una consulta SQL segura para el asistente IA."""
+    """Ejecuta una consulta SQL de solo lectura para el asistente IA o vistas."""
     conn = get_connection()
     cursor = conn.cursor()
     try:
@@ -479,6 +504,17 @@ def ejecutar_consulta_sql(query: str, params: tuple = ()) -> List[Dict[str, Any]
         return rows
     except Exception as e:
         return [{"error": str(e)}]
+    finally:
+        conn.close()
+
+def ejecutar_actualizacion_sql(query: str, params: tuple = ()) -> int:
+    """Ejecuta una sentencia UPDATE/DELETE confirmando la transacción con commit()."""
+    conn = get_connection()
+    try:
+        cursor = conn.cursor()
+        cursor.execute(query, params)
+        conn.commit()
+        return cursor.rowcount
     finally:
         conn.close()
 
@@ -693,20 +729,20 @@ def clasificar_vueltas_sesion(laps: List[Dict[str, Any]]) -> Tuple[List[Dict[str
 
     # Ritmo mínimo (más rápido en s/km) de entre las vueltas significativas para detectar calentamientos/enfriamientos en sesiones de 3 tramos (p.ej. Calentamiento + Test 2k + Enfriamiento)
     ritmos_s_km = [
-        float(l.get("tiempo_s", 0.0)) / (float(l.get("distancia_m", 0.0)) / 1000.0)
+        float(l.get("tiempo_s") or 0.0) / (float(l.get("distancia_m") or 0.0) / 1000.0)
         for l in laps
-        if float(l.get("distancia_m", 0.0)) >= 150 and float(l.get("tiempo_s", 0.0)) > 0
+        if float(l.get("distancia_m") or 0.0) >= 150 and float(l.get("tiempo_s") or 0.0) > 0
     ]
     min_ritmo_s_km = min(ritmos_s_km) if ritmos_s_km else 0.0
 
     for i, lap in enumerate(laps):
         item = dict(lap)
-        dist = float(lap.get("distancia_m", 0.0))
-        t_s = float(lap.get("tiempo_s", 0.0))
-        ritmo = str(lap.get("ritmo_minkm", ""))
+        dist = float(lap.get("distancia_m") or 0.0)
+        t_s = float(lap.get("tiempo_s") or 0.0)
+        ritmo = str(lap.get("ritmo_minkm") or "")
         pace_s_km = (t_s / (dist / 1000.0)) if (dist > 0 and t_s > 0) else 0.0
         es_lento_vs_rapida = (min_ritmo_s_km > 0 and pace_s_km - min_ritmo_s_km >= 25.0)
-        es_ritmo_lento = any(ritmo.startswith(p) for p in ["4:4", "4:5", "5:", "6:", "7:", "8:", "9:", "10:", "11:", "12:", "13:", "14:", "15:", "16:", "17:", "18:", "19:", "20:", "25:", "30:", "--"])
+        es_ritmo_lento = (pace_s_km >= 280.0) if pace_s_km > 0 else any(ritmo.startswith(p) for p in ["4:4", "4:5", "5:", "6:", "7:", "8:", "9:", "10:", "11:", "12:", "13:", "14:", "15:", "16:", "17:", "18:", "19:", "20:", "25:", "30:", "--"])
 
         # 1. Calentamiento: primer lap largo (> 1200m) o bloques iniciales suaves (>= 800m y >= 25 s/km más lentos que la serie rápida)
         if (i == 0 and dist >= 1200 and (total > 3 or (total == 3 and es_lento_vs_rapida))) or (
@@ -718,12 +754,13 @@ def clasificar_vueltas_sesion(laps: List[Dict[str, Any]]) -> Tuple[List[Dict[str
         elif i == total - 1 and dist >= 1000 and (total > 3 or (total == 3 and es_lento_vs_rapida)):
             item["tipo_clasificado"] = "Enfriamiento"
             enfriamiento_km = round(dist / 1000.0, 2)
-        # 3. Recuperación: descanso parado (< 120m), trote suave (< 380m lento o <= 450m siendo >= 25 s/km más lento que la serie rápida)
+        # 3. Recuperación: descanso parado (< 120m), trote suave significativamente más lento que la serie rápida o pausas muy lentas
         else:
             if (
                 dist < 120
-                or (dist < 380 and es_ritmo_lento)
+                or (dist < 380 and es_ritmo_lento and (es_lento_vs_rapida or total <= 2 or pace_s_km >= 360.0))
                 or (dist <= 450 and es_ritmo_lento and es_lento_vs_rapida)
+                or (t_s <= 300 and pace_s_km >= 600.0)
                 or (t_s <= 300 and any(k in ritmo for k in ["10:", "11:", "12:", "15:", "20:", "25:", "30:", "--"]))
             ):
                 item["tipo_clasificado"] = "Recuperación"
@@ -773,6 +810,8 @@ def calcular_splits_km(distancia_km: float, tiempo_total_s: float, laps: Optiona
     # Si no hay laps o cubren menos del 40% del recorrido, repartir linealmente por distancia total
     if cur_d < total_m * 0.4:
         cum_pts = [(0.0, 0.0, None, None, None), (total_m, total_s, None, None, None)]
+    elif cur_d < total_m - 50 and total_s > cur_t:
+        cum_pts.append((total_m, total_s, None, None, None))
 
     def time_and_stats_at(target_d):
         for i in range(1, len(cum_pts)):
