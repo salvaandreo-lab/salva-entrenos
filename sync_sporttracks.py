@@ -154,7 +154,22 @@ def pull_file(file_name, branch="main"):
         tmp_path = local_path + ".tmp"
         with open(tmp_path, "wb") as f:
             f.write(raw_bytes)
+        if clean_path.endswith(".db"):
+            import sqlite3
+            conn_v = sqlite3.connect(tmp_path, timeout=10.0)
+            try:
+                conn_v.execute("SELECT COUNT(*) FROM usuarios").fetchone()
+            finally:
+                conn_v.close()
         os.replace(tmp_path, local_path)
+        if clean_path.endswith(".db"):
+            for ext in ("-wal", "-shm"):
+                sidecar = local_path + ext
+                if os.path.isfile(sidecar):
+                    try:
+                        os.remove(sidecar)
+                    except OSError:
+                        pass
         print(f"📥 Descargada última versión remota de {clean_path} (blob: {blob_sha[:7]})")
         return True
     except Exception as e:
