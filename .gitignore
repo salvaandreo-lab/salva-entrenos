@@ -1,6 +1,10 @@
 __pycache__/
 *.pyc
+*.log
 .garmin_tokens/
+.coros_tokens/
+.strava_tokens/
+.cache_plan_*.json
 .streamlit/secrets.toml
 tunnel.log
 tunnel_output.txt
