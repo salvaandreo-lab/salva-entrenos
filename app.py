@@ -3648,6 +3648,20 @@ def render_gestion_atletas():
             with st.expander(f"🏃 {at['nombre']} (@{at['alias']})", expanded=False):
                 col_u1, col_u2 = st.columns([2, 1])
                 with col_u1:
+                    c_ed1, c_ed2 = st.columns([3, 1])
+                    with c_ed1:
+                        nuevo_nombre_at = st.text_input(
+                            "Nombre y Apellidos:",
+                            value=at.get("nombre") or "",
+                            key=f"nombre_atleta_{at['id']}"
+                        )
+                    with c_ed2:
+                        nuevo_avatar_at = st.text_input(
+                            "Avatar:",
+                            value=at.get("avatar") or "🏃",
+                            max_chars=3,
+                            key=f"avatar_atleta_{at['id']}"
+                        )
                     nuevo_doc = st.text_input(
                         f"URL Plan Google Doc de {at['nombre']}:",
                         value=at.get("doc_plan_url") or "",
@@ -3667,23 +3681,25 @@ def render_gestion_atletas():
                     st.write("")
                     st.write("")
                     if st.button("💾 Guardar Cambios", key=f"btn_save_doc_{at['id']}"):
+                        nom_final = nuevo_nombre_at.strip() if nuevo_nombre_at and nuevo_nombre_at.strip() else at["nombre"]
+                        ava_final = nuevo_avatar_at.strip() if nuevo_avatar_at and nuevo_avatar_at.strip() else (at.get("avatar") or "🏃")
                         database.crear_o_actualizar_usuario(
-                            nombre=at["nombre"],
+                            nombre=nom_final,
                             alias=at["alias"],
                             rol=at.get("rol") or "atleta",
                             entrenador_id=at.get("entrenador_id") or 2,
                             email=at.get("email") or "",
-                            avatar=at.get("avatar") or "🏃",
+                            avatar=ava_final,
                             doc_plan_url=nuevo_doc.strip() if nuevo_doc is not None else None,
                             plataforma_principal=nueva_plat,
                             usuario_id=at["id"]
                         )
                         descargar_plan_cached.clear()
                         plan_entrenador.limpiar_cache_planes()
-                        st.success(f"Datos de {at['nombre']} actualizados.")
+                        st.success(f"Datos de {nom_final} actualizados.")
                         st.rerun()
 
-                if es_salva and at["id"] not in (1, 2):
+                if (es_salva or es_entrenador) and at["id"] not in (1, 2):
                     st.write("")
                     col_del1, col_del2 = st.columns([3, 1])
                     with col_del2:
