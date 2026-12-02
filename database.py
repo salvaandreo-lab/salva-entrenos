@@ -1,12 +1,36 @@
 import sqlite3
 import os
+import sys
 import json
 import shutil
+import tempfile
 import threading
 from datetime import date, timedelta, datetime
 from typing import List, Dict, Any, Optional, Tuple
 
-DB_PATH = os.path.join(os.path.dirname(__file__), "sporttracks.db")
+REPO_DB_PATH = os.path.join(os.path.dirname(__file__), "sporttracks.db")
+
+def _es_entorno_cloud() -> bool:
+    return (
+        os.path.isdir("/mount/src")
+        or bool(os.environ.get("STREAMLIT_SHARING_MODE"))
+        or (not sys.platform.startswith("win") and os.environ.get("GITHUB_ACTIONS") != "true")
+    )
+
+def _resolver_db_path() -> str:
+    if _es_entorno_cloud():
+        runtime_db = os.path.join(tempfile.gettempdir(), "sporttracks_cloud_runtime.db")
+        if not os.path.isfile(runtime_db) and os.path.isfile(REPO_DB_PATH):
+            try:
+                tmp_copy = runtime_db + ".seed.tmp"
+                shutil.copy2(REPO_DB_PATH, tmp_copy)
+                os.replace(tmp_copy, runtime_db)
+            except Exception:
+                return REPO_DB_PATH
+        return runtime_db
+    return REPO_DB_PATH
+
+DB_PATH = _resolver_db_path()
 _BATCH_SYNC_LOCAL = threading.local()
 
 def set_batch_sync(activo: bool) -> None:
@@ -218,7 +242,7 @@ def persistir_base_datos(commit_msg: str = "Actualización de base de datos [ski
         pass
     try:
         import sync_sporttracks
-        return sync_sporttracks.sync_file("sporttracks.db", commit_msg=commit_msg)
+        return sync_sporttracks.sync_file("sporttracks.db", commit_msg=commit_msg, local_source_path=DB_PATH)
     except Exception as e:
         print(f"Aviso de sincronización remota de sporttracks.db: {e}")
         return False
