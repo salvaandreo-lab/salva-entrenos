@@ -767,10 +767,13 @@ def test_13_sync_nube_blob_y_dedup_garmin():
 
     src_app = _leer_archivo("app.py")
     assert "_sincronizar_db_remota_si_hay_cambios" in src_app and "_calcular_git_blob_sha" in src_app
+    assert "local_dest_path=database.DB_PATH" in src_app
+    src_db = _leer_archivo("database.py")
+    assert "_es_entorno_cloud" in src_db and "sporttracks_cloud_runtime.db" in src_db
     src_garmin = _leer_archivo("garmin_sync.py")
     assert "ids_garmin_existentes" in src_garmin and "SELECT actualizado_en FROM sesiones_plataformas" in src_garmin
     src_sync = _leer_archivo("sync_sporttracks.py")
-    assert 'SELECT COUNT(*) FROM usuarios' in src_sync
+    assert 'SELECT COUNT(*) FROM usuarios' in src_sync and "local_source_path" in src_sync and "local_dest_path" in src_sync
 
 
 def main():
