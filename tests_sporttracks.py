@@ -625,6 +625,87 @@ def test_11_oleada3_cache_monitor_y_sync_atomico():
         assert marcador in src_app, f"Falta '{marcador}' en app.py"
 
 
+def test_12_coros_autorenovacion_silenciosa():
+    import json
+    import urllib.request
+    import coros_sync
+    import database
+
+    # 1. Cifrado + HMAC para pwd_enc (solo con clave externa, nunca en texto plano)
+    clave_test = "clave_secreta_prueba_coros_123"
+    h_orig = "5f4dcc3b5aa765d61d8327deb882cf99"
+    enc = coros_sync._cifrar_pwd_hash(h_orig, clave_test)
+    assert enc and enc != h_orig and h_orig not in enc
+    assert coros_sync._descifrar_pwd_hash(enc, clave_test) == h_orig
+    assert coros_sync._descifrar_pwd_hash(enc, "otra_clave_distinta") is None
+
+    # 2. Renovación automática silenciosa ante result=1019 sin pedir cerrar sesión
+    fd, tmp_db = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    orig_db = database.DB_PATH
+    database.DB_PATH = tmp_db
+    os.environ["AUTO_SYNC_BATCH"] = "1"
+    orig_u = urllib.request.urlopen
+    try:
+        database.init_db()
+        uid_t = 99
+        f_tok = os.path.join(coros_sync.COROS_TOKENS_DIR, f"coros_tokens_u{uid_t}.json")
+        f_cred = os.path.join(coros_sync.COROS_TOKENS_DIR, f"coros_creds_u{uid_t}.json")
+        coros_sync.guardar_tokens_coros({
+            "account": "test@coros.com",
+            "accessToken": "TOKEN_CADUCADO",
+            "userId": "u99",
+            "region": "eu",
+            "api_base": "https://teameuapi.coros.com",
+        }, usuario_id=uid_t)
+        coros_sync._guardar_credenciales_renovacion_coros(uid_t, "test@coros.com", h_orig, "eu")
+        assert coros_sync.tiene_autorenovacion_coros(uid_t) is True
+
+        estado = {"renovado": False}
+        class _Resp:
+            headers = {}
+            def __init__(self, payload):
+                self._payload = json.dumps(payload).encode("utf-8")
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self): return self._payload
+
+        def _fake_urlopen(req, timeout=15):
+            url = req.full_url if hasattr(req, "full_url") else str(req)
+            if "/account/login" in url:
+                estado["renovado"] = True
+                return _Resp({"result": "0000", "data": {"accessToken": "TOKEN_NUEVO", "userId": "u99", "nickname": "Test"}})
+            if "/activity/query" in url:
+                tok_hdr = req.headers.get("Accesstoken") or req.headers.get("accesstoken")
+                if tok_hdr == "TOKEN_CADUCADO":
+                    return _Resp({"result": "1019", "message": "Access token is invalid"})
+                return _Resp({"result": "0000", "data": {"dataList": []}})
+            return _Resp({"result": "0000", "data": {}})
+
+        urllib.request.urlopen = _fake_urlopen
+        res = coros_sync.sincronizar_actividades_coros(usuario_id=uid_t, historial_completo=False, max_actividades=5)
+        assert res["status"] == "ok" and estado["renovado"] is True, f"REGRESIÓN auto-renovación 1019: {res}"
+        toks_act = coros_sync.obtener_tokens_guardados(usuario_id=uid_t)
+        assert toks_act["accessToken"] == "TOKEN_NUEVO"
+    finally:
+        urllib.request.urlopen = orig_u
+        database.DB_PATH = orig_db
+        os.environ.pop("AUTO_SYNC_BATCH", None)
+        for p in (
+            tmp_db,
+            os.path.join(coros_sync.COROS_TOKENS_DIR, "coros_tokens_u99.json"),
+            os.path.join(coros_sync.COROS_TOKENS_DIR, "coros_creds_u99.json"),
+        ):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    src_app = _leer_archivo("app.py")
+    assert "form_coros_renovar_{usuario_id}" in src_app and "tiene_autorenovacion_coros" in src_app
+
+
 def main():
     tests = [
         ("01. Sintaxis de todos los módulos", test_01_sintaxis_modulos),
@@ -638,6 +719,7 @@ def main():
         ("09. Oleada 1: aislamiento, 2027 rollover y >1MB", test_09_oleada1_aislamiento_2027_y_persistencia),
         ("10. Oleada 2: IA read-only, sync seguro y UI aislada", test_10_oleada2_ia_sync_y_ui),
         ("11. Oleada 3: caché planes, Monitor XSS y sync atómico", test_11_oleada3_cache_monitor_y_sync_atomico),
+        ("12. COROS auto-renovación silenciosa ante result=1019", test_12_coros_autorenovacion_silenciosa),
     ]
     for titulo, fn in tests:
         fn()
