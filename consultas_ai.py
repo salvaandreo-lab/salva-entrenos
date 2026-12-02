@@ -1,6 +1,7 @@
 import re
 import os
 import json
+import sqlite3
 import urllib.request
 import urllib.error
 from collections import OrderedDict
@@ -39,7 +40,7 @@ def llamar_gemini_api(prompt: str, api_key: str, model: str = "gemini-3.8-flash"
     """Envía un prompt a la API de Google Gemini vía REST con reintento automático de modelos."""
     modelos = [model, "gemini-flash-latest", "gemini-3.5-flash", "gemini-3.1-flash-lite"]
     for mod in modelos:
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent?key={api_key}"
+        url = f"https://generativelanguage.googleapis.com/v1beta/models/{mod}:generateContent"
         payload = {
             "contents": [
                 {"parts": [{"text": prompt}]}
@@ -49,7 +50,10 @@ def llamar_gemini_api(prompt: str, api_key: str, model: str = "gemini-3.8-flash"
         req = urllib.request.Request(
             url,
             data=data,
-            headers={"Content-Type": "application/json; charset=utf-8"},
+            headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "x-goog-api-key": api_key
+            },
             method="POST"
         )
         try:
@@ -82,21 +86,29 @@ def formatear_segundos(s: int) -> str:
         return f"{h:02d}:{m:02d}:{sec:02d}"
     return f"{m:02d}:{sec:02d}"
 
-def obtener_ubicaciones_conocidas() -> List[str]:
-    """Obtiene las ubicaciones registradas en la base de datos."""
+def obtener_ubicaciones_conocidas(usuario_id: Optional[int] = None) -> List[str]:
+    """Obtiene las ubicaciones registradas en la base de datos aisladas por atleta."""
     try:
-        filas = database.ejecutar_consulta_sql("SELECT DISTINCT LOWER(ubicacion) as u FROM entrenamientos WHERE ubicacion IS NOT NULL AND ubicacion != ''")
+        if usuario_id is not None:
+            filas = database.ejecutar_consulta_sql(
+                "SELECT DISTINCT LOWER(ubicacion) as u FROM entrenamientos WHERE ubicacion IS NOT NULL AND ubicacion != '' AND usuario_id = ?",
+                (usuario_id,)
+            )
+        else:
+            filas = database.ejecutar_consulta_sql(
+                "SELECT DISTINCT LOWER(ubicacion) as u FROM entrenamientos WHERE ubicacion IS NOT NULL AND ubicacion != ''"
+            )
         res = [f["u"].strip() for f in filas if f.get("u") and len(f["u"].strip()) > 2]
         return sorted(list(set(res)), key=len, reverse=True)
     except Exception:
         return ["orihuela", "santa pola", "cartagena", "valencia", "alcantarilla", "murcia", "alhama de murcia"]
 
-def detectar_ubicacion_en_pregunta(pregunta: str) -> Optional[str]:
+def detectar_ubicacion_en_pregunta(pregunta: str, usuario_id: Optional[int] = None) -> Optional[str]:
     """Detecta si la pregunta del atleta menciona una ubicación o circuito conocido."""
     preg = pregunta.lower().strip()
     
-    # Comprobar ubicaciones registradas en sporttracks.db
-    ubicaciones = obtener_ubicaciones_conocidas()
+    # Comprobar ubicaciones registradas en sporttracks.db para este atleta
+    ubicaciones = obtener_ubicaciones_conocidas(usuario_id=usuario_id)
     for u in ubicaciones:
         if u in preg:
             return u
@@ -250,7 +262,8 @@ def obtener_datos_frente_a_frente(lugar_o_carrera: str, api_key: str = "", usuar
         datos_cat_principal["ediciones_cron"],
         datos_cat_principal["pb"],
         datos_cat_principal["ultima"],
-        api_key=api_key
+        api_key=api_key,
+        usuario_id=usuario_id
     )
     
     return {
@@ -269,11 +282,19 @@ def obtener_datos_frente_a_frente(lugar_o_carrera: str, api_key: str = "", usuar
         "analisis_coach": analisis_coach
     }
 
-def generar_analisis_tactico_coach(lugar: str, cat_nombre: str, ediciones_cron: List[Dict[str, Any]], pb: Dict[str, Any], ultima: Dict[str, Any], api_key: str = "") -> str:
+def generar_analisis_tactico_coach(lugar: str, cat_nombre: str, ediciones_cron: List[Dict[str, Any]], pb: Dict[str, Any], ultima: Dict[str, Any], api_key: str = "", usuario_id: Optional[int] = None) -> str:
     """Genera un análisis táctico profesional de atletismo con voz del Team Ardil."""
+    nombre_atleta = "este atleta"
+    if usuario_id is not None:
+        try:
+            u_info = database.obtener_usuario_por_id(usuario_id)
+            if u_info and u_info.get("nombre"):
+                nombre_atleta = u_info["nombre"]
+        except Exception:
+            pass
     if api_key and len(ediciones_cron) >= 2:
         try:
-            prompt_coach = f"""Eres el entrenador de atletismo de Salva Andreo en el Team Ardil.
+            prompt_coach = f"""Eres el entrenador de atletismo de {nombre_atleta} en el Team Ardil.
 Analiza sus participaciones en {lugar} ({cat_nombre}):
 - Récord Personal (PB): {pb['fecha']} con tiempo {pb['tiempo_formateado']} a {pb['ritmo_minkm']} min/km.
 - Última edición: {ultima['fecha']} con tiempo {ultima['tiempo_formateado']} a {ultima['ritmo_minkm']} min/km (diferencia: {ultima['diferencia_vs_pb']}).
@@ -575,6 +596,65 @@ def procesar_consulta_series(pregunta: str, usuario_id: int = 1) -> Optional[str
 
     return texto
 
+_TABLAS_IA_PERMITIDAS = {"entrenamientos", "series_laps", "entrenamientos_splits_km"}
+
+def ejecutar_sql_ia_seguro(sql_raw: str, usuario_id: int) -> List[Dict[str, Any]]:
+    """
+    Ejecuta una consulta SELECT generada por IA en modo estrictamente solo lectura,
+    con authorizer SQLite restringido a tablas deportivas y aislamiento por usuario_id.
+    """
+    if not sql_raw or not isinstance(sql_raw, str):
+        return [{"error": "Consulta SQL vacía."}]
+
+    sql = sql_raw.strip().rstrip(";").strip()
+    if ";" in sql:
+        return [{"error": "Múltiples sentencias SQL no permitidas."}]
+    if not re.match(r"^\s*SELECT\b", sql, re.IGNORECASE):
+        return [{"error": "Solo se permiten consultas SELECT."}]
+
+    palabras_prohibidas = r"\b(INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|PRAGMA|ATTACH|DETACH|VACUUM|REINDEX|LOAD_EXTENSION)\b"
+    if re.search(palabras_prohibidas, sql, re.IGNORECASE):
+        return [{"error": "Operación SQL no permitida."}]
+
+    if not re.search(r"\bentrenamientos\b", sql, re.IGNORECASE):
+        return [{"error": "La consulta debe consultar entrenamientos del atleta activo."}]
+
+    if re.search(r"\busuario_id\s*(!=|<>|<|>|<=|>=|\bIN\b|\bNOT\b|\bIS\b)", sql, re.IGNORECASE):
+        return [{"error": "Operador inválido en filtro de atleta."}]
+    if re.search(r"\bOR\s+(1\s*=\s*1|TRUE)\b", sql, re.IGNORECASE):
+        return [{"error": "Expresión OR booleana no permitida."}]
+
+    uids_filtrados = re.findall(r"\busuario_id\s*=\s*(\d+)", sql, re.IGNORECASE)
+    if not uids_filtrados or any(int(u) != int(usuario_id) for u in uids_filtrados):
+        return [{"error": "Aislamiento de atleta requerido (usuario_id)."}]
+
+    def _authorizer(action, arg1, arg2, db_name, trigger_name):
+        if action == sqlite3.SQLITE_SELECT:
+            return sqlite3.SQLITE_OK
+        if action == sqlite3.SQLITE_READ:
+            if arg1 in _TABLAS_IA_PERMITIDAS:
+                return sqlite3.SQLITE_OK
+            return sqlite3.SQLITE_DENY
+        if action == sqlite3.SQLITE_FUNCTION:
+            if (arg2 or "").lower() == "load_extension":
+                return sqlite3.SQLITE_DENY
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    db_uri = f"file:{database.DB_PATH}?mode=ro"
+    conn = sqlite3.connect(db_uri, uri=True, timeout=15.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.set_authorizer(_authorizer)
+        cursor = conn.cursor()
+        cursor.execute(sql)
+        rows = [dict(r) for r in cursor.fetchmany(100)]
+        return rows
+    except Exception as e:
+        return [{"error": str(e)}]
+    finally:
+        conn.close()
+
 def responder_con_text_to_sql(pregunta: str, api_key: str, usuario_id: int = 1) -> Optional[str]:
     """Motor inteligente Text-to-SQL con Gemini para preguntas deportivas generales."""
     try:
@@ -598,11 +678,8 @@ INSTRUCCIONES OBLIGATORIAS:
 
         sql_generado = llamar_gemini_api(prompt_sql, api_key)
         sql_limpio = re.sub(r"```(?:sql)?", "", sql_generado).strip()
-        
-        if not sql_limpio.upper().startswith("SELECT"):
-            return None
 
-        filas = database.ejecutar_consulta_sql(sql_limpio)
+        filas = ejecutar_sql_ia_seguro(sql_limpio, usuario_id=usuario_id)
         if filas and "error" in filas[0]:
             return None
 
@@ -642,7 +719,7 @@ def responder_consulta_entrenamientos(pregunta: str, usuario_id: int = 1) -> Any
     pregunta_lower = pregunta.lower().strip()
 
     # ==================== CASO 1: CARRERA O UBICACIÓN (FRENTE A FRENTE) ====================
-    lugar = detectar_ubicacion_en_pregunta(pregunta)
+    lugar = detectar_ubicacion_en_pregunta(pregunta, usuario_id=usuario_id)
     if lugar:
         faf_datos = obtener_datos_frente_a_frente(lugar, api_key=api_key, usuario_id=usuario_id)
         if faf_datos and faf_datos.get("total_sesiones", 0) > 0:
