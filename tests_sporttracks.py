@@ -564,6 +564,67 @@ def test_10_oleada2_ia_sync_y_ui():
         assert marcador in src_app, f"Falta '{marcador}' en app.py"
 
 
+def test_11_oleada3_cache_monitor_y_sync_atomico():
+    import urllib.request
+    import plan_entrenador
+
+    # 1. Caché en memoria TTL para descargar_plan_entrenador (evita N descargas repetidas en Monitor)
+    plan_entrenador.limpiar_cache_planes()
+    html_fake = """<html><body><table>
+      <tr><td>Semana</td><td>Lunes</td><td>Martes</td><td>Miércoles</td><td>Jueves</td><td>Viernes</td><td>Sábado</td><td>Domingo</td></tr>
+      <tr><td>01-12 al 07-12</td><td>Descanso</td><td>Rodaje 10 kms</td><td>Series 5x1000</td><td>Descanso</td><td>Rodaje 8 kms</td><td>Descanso</td><td>Long Run 20 kms</td></tr>
+    </table></body></html>"""
+    llamadas = [0]
+    class _R:
+        def __enter__(self): return self
+        def __exit__(self, *a): pass
+        def read(self): return html_fake.encode("utf-8")
+
+    orig_u = urllib.request.urlopen
+    def _fake_open(*a, **kw):
+        llamadas[0] += 1
+        return _R()
+    urllib.request.urlopen = _fake_open
+    try:
+        u_test = "https://docs.google.com/document/d/test_cache_ttl_oleada3_xyz/edit"
+        d1 = plan_entrenador.descargar_plan_entrenador(u_test)
+        d2 = plan_entrenador.descargar_plan_entrenador(u_test)
+        assert len(d1) == len(d2) and llamadas[0] == 1, f"REGRESIÓN caché plan: {llamadas[0]} llamadas"
+        plan_entrenador.limpiar_cache_planes()
+    finally:
+        urllib.request.urlopen = orig_u
+        cf = os.path.join(BASE_DIR, ".cache_plan_test_cache_ttl_oleada3_xyz_auto.json")
+        if os.path.exists(cf):
+            try:
+                os.remove(cf)
+            except OSError:
+                pass
+
+    # 2. database.py: cierre previo de SQLite antes de HTTP y wal_checkpoint antes de sync
+    src_db = _leer_archivo("database.py")
+    assert "wal_checkpoint(TRUNCATE)" in src_db
+    pos_close = src_db.find("# Plan previsto para hoy (100% independiente para cada atleta, fuera de la conexión SQLite)")
+    assert pos_close != -1 and "conn.close()" in src_db[pos_close - 120:pos_close]
+
+    # 3. sync_sporttracks.py: lookup dinámico de token y reintento en conflicto 409
+    src_sync = _leer_archivo("sync_sporttracks.py")
+    assert "_obtener_github_token" in src_sync and "e.code == 409" in src_sync
+
+    # 4. app.py: sin monkey-patch de calcular_splits_km, Monitor escapado y keys aisladas
+    src_app = _leer_archivo("app.py")
+    assert "database.calcular_splits_km = calcular_splits_km" not in src_app, "REGRESIÓN: sigue monkey-patch obsoleto"
+    for marcador in [
+        "database.calcular_splits_km(",
+        "avatar_esc = html.escape",
+        'key=f"hist_sel_dia_{target_uid}"',
+        'key=f"series_ses_sel_{usuario_id}_{dist_sel}"',
+        'key=f"sel_personal_sec_{usuario_id}"',
+        'rol=at.get("rol") or "atleta"',
+        "plan_entrenador.limpiar_cache_planes()",
+    ]:
+        assert marcador in src_app, f"Falta '{marcador}' en app.py"
+
+
 def main():
     tests = [
         ("01. Sintaxis de todos los módulos", test_01_sintaxis_modulos),
@@ -576,6 +637,7 @@ def main():
         ("08. COROS gzip, laps type==2 (cm/cs) y 5x1.000m", test_08_coros_gzip_laps_y_series_miles),
         ("09. Oleada 1: aislamiento, 2027 rollover y >1MB", test_09_oleada1_aislamiento_2027_y_persistencia),
         ("10. Oleada 2: IA read-only, sync seguro y UI aislada", test_10_oleada2_ia_sync_y_ui),
+        ("11. Oleada 3: caché planes, Monitor XSS y sync atómico", test_11_oleada3_cache_monitor_y_sync_atomico),
     ]
     for titulo, fn in tests:
         fn()
