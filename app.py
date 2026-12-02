@@ -4,6 +4,8 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import os
+import json
+import html
 import base64
 import tempfile
 import time
@@ -832,19 +834,23 @@ with st.sidebar:
             if st.button("Guardar Atleta", use_container_width=True, key="btn_guardar_nuevo_atleta"):
                 if n_nombre and n_alias:
                     clean_ali = n_alias.lower().strip()
-                    if clean_ali == "salva":
-                        st.error("El alias 'salva' está reservado para tu perfil principal.")
+                    aliases_existentes = {str(u.get("alias", "")).lower().strip() for u in usuarios_db}
+                    if clean_ali in ("salva", "mister") or clean_ali in aliases_existentes:
+                        st.error(f"El alias '{clean_ali}' ya está en uso o reservado. Elige otro alias único.")
                     else:
-                        nuevo_id = database.crear_o_actualizar_usuario(
-                            nombre=n_nombre.strip(),
-                            alias=clean_ali,
-                            rol="atleta",
-                            entrenador_id=2,
-                            avatar=n_avatar.upper().strip() if n_avatar else "🏃"
-                        )
-                        st.session_state["usuario_id_activo"] = nuevo_id
-                        st.success(f"Atleta '{n_nombre}' registrado.")
-                        st.rerun()
+                        try:
+                            nuevo_id = database.crear_o_actualizar_usuario(
+                                nombre=n_nombre.strip(),
+                                alias=clean_ali,
+                                rol="atleta",
+                                entrenador_id=2,
+                                avatar=n_avatar.upper().strip() if n_avatar else "🏃"
+                            )
+                            st.session_state["usuario_id_activo"] = nuevo_id
+                            st.success(f"Atleta '{n_nombre}' registrado.")
+                            st.rerun()
+                        except ValueError as ve:
+                            st.error(str(ve))
                 else:
                     st.warning("Introduce al menos nombre y alias.")
 
@@ -1321,16 +1327,19 @@ def render_monitor_equipo():
 
 def render_tab_home_atleta():
     # --- 1. DATO: ÚLTIMO ENTRENO ---
-    ultimo_entreno_raw = database.ejecutar_consulta_sql("SELECT * FROM entrenamientos WHERE usuario_id = ? ORDER BY fecha DESC LIMIT 1", (usuario_id,))
+    ultimo_entreno_raw = [
+        r for r in database.ejecutar_consulta_sql("SELECT * FROM entrenamientos WHERE usuario_id = ? ORDER BY fecha DESC LIMIT 1", (usuario_id,))
+        if isinstance(r, dict) and "fecha" in r
+    ]
     if ultimo_entreno_raw:
         ult_entreno = ultimo_entreno_raw[0]
         f_ult_full = ult_entreno['fecha']
         f_ult = f_ult_full[:10]
         p_match = [p for p in comparativa_plan if p.get("fecha") == f_ult]
         tit_ult = p_match[0]["titulo_sugerido"] if p_match else (ult_entreno.get("titulo") or "Carrera")
-        km_ult = f"{ult_entreno.get('distancia_km', 0):.2f}"
-        t_ult = ult_entreno.get("tiempo_formateado", "--")
-        r_ult = ult_entreno.get("ritmo_medio_minkm", "--")
+        km_ult = f"{float(ult_entreno.get('distancia_km') or 0.0):.2f}"
+        t_ult = ult_entreno.get("tiempo_formateado") or "--"
+        r_ult = ult_entreno.get("ritmo_medio_minkm") or "--"
         cal_ult = ult_entreno.get("calorias") or "--"
         ub_ult = ult_entreno.get("ubicacion") or "Murcia"
     else:
@@ -1446,7 +1455,10 @@ def render_tab_home_atleta():
     ORDER BY e.fecha DESC
     LIMIT 25
     """
-    candidatos_series = database.ejecutar_consulta_sql(query_ult_series, (usuario_id,))
+    candidatos_series = [
+        s for s in database.ejecutar_consulta_sql(query_ult_series, (usuario_id,))
+        if isinstance(s, dict) and "id" in s
+    ]
     ult_sesion_series = [
         s for s in candidatos_series
         if es_sesion_series_real(s["id"], s["fecha"], s["titulo"], s.get("notas_entrenador", ""), comparativa_plan)
@@ -1463,23 +1475,25 @@ def render_tab_home_atleta():
         ub_series = ult_sesion_series[0].get("ubicacion") or "Alcantarilla"
         
         # Agrupación inteligente de series (detectar sesiones mixtas como 8x300m + 1x1000m)
+        def _label_grupo_serie(dm_val: float) -> str:
+            if 850 <= dm_val <= 1150:
+                return "1000m"
+            if 1500 <= dm_val <= 1700:
+                return "1600m"
+            if 1850 <= dm_val <= 2150:
+                return "2000m"
+            if 250 <= dm_val <= 350:
+                return "300m"
+            if 370 <= dm_val <= 430:
+                return "400m"
+            if 470 <= dm_val <= 530:
+                return "500m"
+            return f"{int(round(dm_val / 50) * 50)}m"
+
         dist_grupos = {}
         for l in laps_s_solo:
-            dm = float(l.get("distancia_m", 0))
-            if 850 <= dm <= 1150:
-                d_label = "1000m"
-            elif 1500 <= dm <= 1700:
-                d_label = "1600m"
-            elif 1850 <= dm <= 2150:
-                d_label = "2000m"
-            elif 250 <= dm <= 350:
-                d_label = "300m"
-            elif 370 <= dm <= 430:
-                d_label = "400m"
-            elif 470 <= dm <= 530:
-                d_label = "500m"
-            else:
-                d_label = f"{int(round(dm/50)*50)}m"
+            dm = float(l.get("distancia_m") or 0.0)
+            d_label = _label_grupo_serie(dm)
             dist_grupos[d_label] = dist_grupos.get(d_label, 0) + 1
 
         n_series_txt = " + ".join(f"{cnt}x{lbl}" for lbl, cnt in dist_grupos.items()) if len(dist_grupos) > 1 else f"{len(laps_s_solo)} series"
@@ -1491,24 +1505,23 @@ def render_tab_home_atleta():
         sub_met2_lbl, sub_met2_val = "⏱️ Recuperación", "1' pausa"
 
         if laps_s_solo:
-            t_laps = [l["tiempo_s"] for l in laps_s_solo if l.get("tiempo_s")]
-            mejor_t_s = min(t_laps) if t_laps else 0
-            media_t_s = sum(t_laps) / len(t_laps) if t_laps else 0
-            mejor_serie_str = f"{int(mejor_t_s // 60)}:{int(mejor_t_s % 60):02d}"
-            media_serie_str = f"{int(media_t_s // 60)}:{int(media_t_s % 60):02d}"
+            t_laps = [float(l.get("tiempo_s") or 0.0) for l in laps_s_solo if (l.get("tiempo_s") or 0) > 0]
+            mejor_t_s = min(t_laps) if t_laps else 0.0
+            media_t_s = sum(t_laps) / len(t_laps) if t_laps else 0.0
+            mejor_serie_str = f"{int(mejor_t_s // 60)}:{int(mejor_t_s % 60):02d}" if mejor_t_s > 0 else "--:--"
+            media_serie_str = f"{int(media_t_s // 60)}:{int(media_t_s % 60):02d}" if media_t_s > 0 else "--:--"
 
             if es_mixta:
-                # Ordenar grupos por distancia
-                gr_keys = sorted(dist_grupos.keys(), key=lambda x: int(re.sub(r'\D', '', x)))
+                gr_keys = sorted(dist_grupos.keys(), key=lambda x: int(re.sub(r'\D', '', x) or 0))
                 g_corta, g_larga = gr_keys[0], gr_keys[-1]
-                laps_corta = [l for l in laps_s_solo if g_corta in f"{int(round(float(l.get('distancia_m', 0))))}m" or (g_corta == "300m" and 250 <= float(l.get("distancia_m", 0)) <= 350)]
-                laps_larga = [l for l in laps_s_solo if g_larga in f"{int(round(float(l.get('distancia_m', 0))))}m" or (g_larga == "1000m" and 850 <= float(l.get("distancia_m", 0)) <= 1150)]
+                laps_corta = [l for l in laps_s_solo if _label_grupo_serie(float(l.get("distancia_m") or 0.0)) == g_corta and (l.get("tiempo_s") or 0) > 0]
+                laps_larga = [l for l in laps_s_solo if _label_grupo_serie(float(l.get("distancia_m") or 0.0)) == g_larga and (l.get("tiempo_s") or 0) > 0]
                 if laps_corta:
-                    t_c = min([l["tiempo_s"] for l in laps_corta])
+                    t_c = min(float(l.get("tiempo_s") or 0.0) for l in laps_corta)
                     sub_met1_lbl = f"⚡ Mejor {g_corta}"
                     sub_met1_val = f"{int(t_c // 60):02d}:{int(t_c % 60):02d}"
                 if laps_larga:
-                    t_l = laps_larga[0]["tiempo_s"]
+                    t_l = float(laps_larga[0].get("tiempo_s") or 0.0)
                     sub_met2_lbl = f"⚡ Serie {g_larga}"
                     sub_met2_val = f"{int(t_l // 60):02d}:{int(t_l % 60):02d}"
             else:
@@ -1711,14 +1724,17 @@ def render_tab_home_atleta():
 
     with col_focus_left:
         # Actividad Reciente / Destacada
-        ultimos_entrenos = database.ejecutar_consulta_sql("SELECT * FROM entrenamientos WHERE usuario_id = ? ORDER BY fecha DESC LIMIT 15", (usuario_id,))
+        ultimos_entrenos = [
+            e for e in database.ejecutar_consulta_sql("SELECT * FROM entrenamientos WHERE usuario_id = ? ORDER BY fecha DESC LIMIT 15", (usuario_id,))
+            if isinstance(e, dict) and "id" in e
+        ]
         if ultimos_entrenos:
             opciones_entrenos = {
-                f"{e['fecha'][:10]} · {e['titulo']} ({e['distancia_km']} km)": e['id']
+                f"{e['id']} | {str(e.get('fecha', ''))[:10]} · {e.get('titulo') or 'Entrenamiento'} ({float(e.get('distancia_km') or 0.0):.2f} km)": e['id']
                 for e in ultimos_entrenos
             }
             # Selector compacto para cambiar de actividad
-            sel_nombre = st.selectbox("🔽 Seleccionar actividad para visualizar:", list(opciones_entrenos.keys()), index=0)
+            sel_nombre = st.selectbox("🔽 Seleccionar actividad para visualizar:", list(opciones_entrenos.keys()), index=0, key=f"sel_actividad_focus_{usuario_id}")
             act_id = opciones_entrenos[sel_nombre]
             act_sel, laps_act = database.obtener_detalle_entrenamiento(act_id)
 
@@ -2118,12 +2134,13 @@ with tab_plan:
                         st.markdown(f"**{idx+1}.** {preg['mensaje']}")
                     with col_pr2:
                         if preg.get("entreno_id"):
-                            if st.button("✅ Asignar", key=f"btn_preg_{idx}", use_container_width=True):
+                            if st.button("✅ Asignar", key=f"btn_preg_u{usuario_id}_{idx}", use_container_width=True):
                                 nuevo_tit = preg.get("plan_desc", "Entrenamiento del Plan")
-                                database.ejecutar_consulta_sql(
-                                    "UPDATE entrenamientos SET titulo = ? WHERE id = ?",
-                                    (nuevo_tit, preg["entreno_id"])
+                                database.ejecutar_actualizacion_sql(
+                                    "UPDATE entrenamientos SET titulo = ? WHERE id = ? AND usuario_id = ?",
+                                    (nuevo_tit, preg["entreno_id"], usuario_id)
                                 )
+                                database.persistir_base_datos(f"Etiquetado manual entreno {preg['entreno_id']} [skip ci]")
                                 st.success("¡Asignado y renombrado!")
                                 st.rerun()
 
@@ -2243,14 +2260,14 @@ with tab_plan:
 
     # Configuración de URL del documento
     with st.expander("⚙️ Configuración del enlace de Google Docs de este atleta", expanded=(not doc_url)):
-        nueva_url = st.text_input("URL del Google Doc de entrenamientos:", value=doc_url or "", key="input_doc_url_tab_plan")
-        if st.button("💾 Guardar enlace del plan", key="btn_save_plan_tab_plan"):
+        nueva_url = st.text_input("URL del Google Doc de entrenamientos:", value=doc_url or "", key=f"input_doc_url_tab_plan_{usuario_id}")
+        if st.button("💾 Guardar enlace del plan", key=f"btn_save_plan_tab_plan_{usuario_id}"):
             n_clean = nueva_url.strip() if nueva_url and nueva_url.strip() else None
-            database.ejecutar_consulta_sql(
+            database.ejecutar_actualizacion_sql(
                 "UPDATE usuarios SET doc_plan_url = ? WHERE id = ?",
                 (n_clean, usuario_id)
             )
-            cargar_plan_y_comparativa.clear()
+            descargar_plan_cached.clear()
             database.persistir_base_datos(f"Actualizado Google Doc de atleta id {usuario_id} [skip ci]")
             st.success("¡Enlace actualizado correctamente para este atleta!")
             st.rerun()
@@ -2647,7 +2664,10 @@ def render_historial_sesiones():
             nom_sel = st.selectbox("🔽 Seleccionar atleta para consultar su historial:", list(nom_map.keys()), index=idx_def)
             target_uid = nom_map[nom_sel]
 
-    entrenos_raw = database.ejecutar_consulta_sql("SELECT * FROM entrenamientos WHERE usuario_id = ? ORDER BY fecha DESC", (target_uid,))
+    entrenos_raw = [
+        r for r in database.ejecutar_consulta_sql("SELECT * FROM entrenamientos WHERE usuario_id = ? ORDER BY fecha DESC", (target_uid,))
+        if isinstance(r, dict) and "id" in r
+    ]
 
     if not entrenos_raw:
         st.info("ℹ️ No hay entrenamientos registrados para este perfil. Sincroniza con Garmin, Coros o Strava para ver tu historial.")
@@ -2895,12 +2915,14 @@ def render_historial_sesiones():
                 c_k3.caption(estrategia_texto)
 
             # Ritmo medio general para desviaciones
-            ritmo_medio_seg = (entreno_sel.get("tiempo_total_s", 0) / (entreno_sel.get("distancia_km", 1) or 1)) if entreno_sel.get("distancia_km", 0) > 0 else 0
+            t_tot_s = float(entreno_sel.get("tiempo_total_s") or 0)
+            d_tot_km = float(entreno_sel.get("distancia_km") or 0)
+            ritmo_medio_seg = (t_tot_s / d_tot_km) if d_tot_km > 0 and t_tot_s > 0 else 0.0
 
             # Asegurar columna desviacion_ritmo_s
             if "desviacion_ritmo_s" not in df_splits.columns or df_splits["desviacion_ritmo_s"].isna().all():
                 df_splits["desviacion_ritmo_s"] = df_splits.apply(
-                    lambda r: (r["tiempo_s"] / (r["distancia_m"] / 1000.0)) - ritmo_medio_seg if r.get("distancia_m", 0) > 0 and ritmo_medio_seg > 0 else 0.0,
+                    lambda r: (float(r.get("tiempo_s") or 0.0) / (float(r.get("distancia_m") or 0.0) / 1000.0)) - ritmo_medio_seg if (r.get("distancia_m") or 0) > 0 and ritmo_medio_seg > 0 else 0.0,
                     axis=1
                 )
 
@@ -2962,7 +2984,9 @@ def render_historial_sesiones():
             )
 
             # Añadir línea de ritmo medio
-            ritmo_medio_seg = (entreno_sel.get("tiempo_total_s", 0) / (entreno_sel.get("distancia_km", 1) or 1)) if entreno_sel.get("distancia_km", 0) > 0 else 0
+            d_km_g = float(entreno_sel.get("distancia_km") or 0)
+            t_tot_g = float(entreno_sel.get("tiempo_total_s") or 0)
+            ritmo_medio_seg = (t_tot_g / d_km_g) if d_km_g > 0 and t_tot_g > 0 else 0
             if ritmo_medio_seg > 0:
                 fig_strava.add_hline(
                     y=ritmo_medio_seg,
@@ -3715,13 +3739,14 @@ def render_gestion_atletas():
                             nombre=at["nombre"],
                             alias=at["alias"],
                             rol="atleta",
-                            entrenador_id=at.get("entrenador_id", 2),
-                            email=at.get("email"),
-                            avatar=at.get("avatar"),
-                            doc_plan_url=nuevo_doc.strip() if nuevo_doc else None,
+                            entrenador_id=at.get("entrenador_id") or 2,
+                            email=at.get("email") or "",
+                            avatar=at.get("avatar") or "🏃",
+                            doc_plan_url=nuevo_doc.strip() if nuevo_doc is not None else None,
                             plataforma_principal=nueva_plat,
                             usuario_id=at["id"]
                         )
+                        descargar_plan_cached.clear()
                         st.success(f"Datos de {at['nombre']} actualizados.")
                         st.rerun()
 
@@ -3758,21 +3783,25 @@ def render_gestion_atletas():
             if submit_atleta:
                 if n_nom and n_ali:
                     clean_ali = n_ali.lower().strip()
-                    if clean_ali == "salva":
-                        st.error("El alias 'salva' está reservado para tu perfil principal.")
+                    aliases_existentes = {str(u.get("alias", "")).lower().strip() for u in usuarios_db}
+                    if clean_ali in ("salva", "mister") or clean_ali in aliases_existentes:
+                        st.error(f"El alias '{clean_ali}' ya está en uso o reservado. Elige otro alias único.")
                     else:
-                        nuevo_id = database.crear_o_actualizar_usuario(
-                            nombre=n_nom.strip(),
-                            alias=clean_ali,
-                            rol="atleta",
-                            entrenador_id=2,
-                            avatar=n_ava.upper().strip() if n_ava else "🏃",
-                            doc_plan_url=n_url.strip() if n_url else None,
-                            plataforma_principal=n_plat
-                        )
-                        st.session_state["usuario_id_activo"] = nuevo_id
-                        st.success(f"Atleta '{n_nom}' añadido con éxito al equipo ({n_plat.upper()}).")
-                        st.rerun()
+                        try:
+                            nuevo_id = database.crear_o_actualizar_usuario(
+                                nombre=n_nom.strip(),
+                                alias=clean_ali,
+                                rol="atleta",
+                                entrenador_id=2,
+                                avatar=n_ava.upper().strip() if n_ava else "🏃",
+                                doc_plan_url=n_url.strip() if n_url else None,
+                                plataforma_principal=n_plat
+                            )
+                            st.session_state["usuario_id_activo"] = nuevo_id
+                            st.success(f"Atleta '{n_nom}' añadido con éxito al equipo ({n_plat.upper()}).")
+                            st.rerun()
+                        except ValueError as ve:
+                            st.error(str(ve))
                 else:
                     st.warning("Introduce nombre y alias.")
     else:
