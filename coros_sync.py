@@ -211,6 +211,10 @@ def consultar_actividades_coros(
     with urllib.request.urlopen(req, timeout=15) as resp:
         res = _decodificar_respuesta_json(resp)
 
+    res_code = str(res.get("result", "")).strip()
+    if res_code and res_code != "0000":
+        raise RuntimeError(f"Error API COROS (result={res_code}): {res.get('message') or 'Sesión expirada o inválida'}")
+
     if "data" in res and isinstance(res["data"], dict) and "dataList" in res["data"]:
         return res["data"]["dataList"] or []
     elif "data" in res and isinstance(res["data"], list):
@@ -434,7 +438,7 @@ def parsear_actividad_coros(
     if lap_items_extraidos:
         # Detectar escala real de distancia (en COROS lapItemList viene en cm: /100) y tiempo (en cs: /100)
         sum_raw_dist = sum(float(l.get("distance") or 0.0) for l in lap_items_extraidos)
-        dist_scale = 100.0 if sum_raw_dist > 20000 else 1.0
+        dist_scale = 100.0 if sum_raw_dist > 50000 else 1.0
         if distancia_m > 0 and sum_raw_dist > 0:
             ratio_d = sum_raw_dist / distancia_m
             if 500.0 <= ratio_d <= 2000.0:
@@ -681,12 +685,10 @@ def sincronizar_actividades_coros(
         page += 1
         time.sleep(0.3)
 
-    # Actualizar fecha de última sincronización
-    tokens["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    guardar_tokens_coros(tokens, usuario_id=usuario_id)
-
-    # Persistencia permanente en GitHub
+    # Actualizar fecha de última sincronización solo si hubo novedades
     if nuevos_guardados > 0:
+        tokens["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        guardar_tokens_coros(tokens, usuario_id=usuario_id)
         try:
             database.persistir_base_datos(f"Sincronizados {nuevos_guardados} entrenos de COROS (atleta id {usuario_id}) [skip ci]")
         except Exception:
@@ -713,7 +715,7 @@ def sincronizar_actividades_coros(
         "total": total_analizadas
     }
 
-def reprocesar_laps_actividades_existentes(usuario_id: int = 8, limite: int = 30, solo_recientes: bool = False) -> Dict[str, Any]:
+def reprocesar_laps_actividades_existentes(usuario_id: int = 1, limite: int = 30, solo_recientes: bool = False) -> Dict[str, Any]:
     """
     Recorre las actividades de un usuario que solo tienen 1 vuelta dummy y consulta
     a COROS para descargar el desglose real de laps y repeticiones de series.
