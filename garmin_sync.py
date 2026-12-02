@@ -159,15 +159,38 @@ def conectar_garmin(email: str, password: str = "", tokenstore_dir: Optional[str
 
     target_uid = usuario_id if usuario_id is not None else 1
     token_json_file = os.path.join(tokenstore_dir, "garmin_tokens.json")
-    if not os.path.isfile(token_json_file):
-        try:
-            db_tok = database.obtener_sesion_plataforma(target_uid, "garmin")
-            if db_tok:
+    db_tok = None
+    try:
+        db_tok = database.obtener_sesion_plataforma(target_uid, "garmin")
+    except Exception:
+        db_tok = None
+
+    if not password and db_tok:
+        debe_restaurar = not os.path.isfile(token_json_file)
+        if not debe_restaurar:
+            try:
+                with open(token_json_file, "r", encoding="utf-8") as f:
+                    disk_tok = json.load(f)
+                if disk_tok != db_tok:
+                    conn_ts = database.get_connection()
+                    r_ts = conn_ts.execute(
+                        "SELECT actualizado_en FROM sesiones_plataformas WHERE usuario_id = ? AND plataforma = 'garmin'",
+                        (target_uid,)
+                    ).fetchone()
+                    conn_ts.close()
+                    if r_ts and r_ts[0]:
+                        db_epoch = datetime.strptime(str(r_ts[0])[:19], "%Y-%m-%d %H:%M:%S").timestamp()
+                        if db_epoch >= os.path.getmtime(token_json_file):
+                            debe_restaurar = True
+            except Exception:
+                debe_restaurar = True
+        if debe_restaurar:
+            try:
                 os.makedirs(tokenstore_dir, exist_ok=True)
                 with open(token_json_file, "w", encoding="utf-8") as f:
                     json.dump(db_tok, f, indent=2)
-        except Exception:
-            pass
+            except Exception:
+                pass
 
     client = Garmin(email, password)
     # Intentar login usando tokens guardados si existen
@@ -177,7 +200,8 @@ def conectar_garmin(email: str, password: str = "", tokenstore_dir: Optional[str
             if os.path.isfile(token_json_file):
                 with open(token_json_file, "r", encoding="utf-8") as f:
                     updated_tokens = json.load(f)
-                database.guardar_sesion_plataforma(target_uid, "garmin", updated_tokens)
+                if updated_tokens != db_tok:
+                    database.guardar_sesion_plataforma(target_uid, "garmin", updated_tokens)
         except Exception as e_tok:
             print(f"Aviso guardando tokens Garmin en DB: {e_tok}")
         return client, "Conexión exitosa"
