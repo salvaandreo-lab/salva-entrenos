@@ -387,6 +387,129 @@ def test_08_coros_gzip_laps_y_series_miles():
     assert "timeout=" in src_db and '"tiempo_s" in l' in src_app
 
 
+def test_09_oleada1_aislamiento_2027_y_persistencia():
+    import urllib.request
+    import database
+    import plan_entrenador
+
+    fd, tmp_db = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    orig_db = database.DB_PATH
+    database.DB_PATH = tmp_db
+    os.environ["AUTO_SYNC_BATCH"] = "1"
+    try:
+        database.init_db()
+        # 1. El usuario con id=8 en BD nueva NO debe recibir el plan de Jose Ángel al ejecutar init_db()
+        for idx in range(5, 9):
+            uid = database.crear_o_actualizar_usuario(f"Atleta {idx}", f"atleta{idx}", rol="atleta", sync_remoto=False)
+            if uid == 8:
+                u8_new = database.obtener_usuario_por_id(8)
+        database.init_db()
+        u8_after = database.obtener_usuario_por_id(8)
+        assert u8_after["doc_plan_url"] is None, f"REGRESIÓN init_db() pisó id=8: {u8_after}"
+
+        # 2. Alias duplicado en alta nueva debe lanzar ValueError (no sobrescribir Míster ni otro atleta)
+        try:
+            database.crear_o_actualizar_usuario("Fake", "mister", rol="atleta", sync_remoto=False)
+            raise AssertionError("REGRESIÓN: crear_o_actualizar_usuario sobrescribió al alias 'mister'")
+        except ValueError:
+            pass
+
+        # 3. Dos atletas distintos pueden guardar el mismo fit_hash sin colisión
+        u5 = 5
+        u6 = 6
+        id5 = database.guardar_entrenamiento({
+            "fecha": "2026-11-20 09:00:00", "titulo": "Test", "distancia_km": 10.0,
+            "tiempo_total_s": 2400, "fit_hash": "same_fit_hash_abc"
+        }, [{"lap_numero": 1, "distancia_m": 1000.0, "tiempo_s": 240.0, "ritmo_minkm": "4:00"}], usuario_id=u5)
+        id6 = database.guardar_entrenamiento({
+            "fecha": "2026-11-20 09:00:00", "titulo": "Test", "distancia_km": 10.0,
+            "tiempo_total_s": 2400, "fit_hash": "same_fit_hash_abc"
+        }, [], usuario_id=u6)
+        assert id5 and id6 and id5 != id6, f"REGRESIÓN colisión fit_hash entre atletas: id5={id5}, id6={id6}"
+
+        # 4. ejecutar_actualizacion_sql debe persistir UPDATE con commit()
+        database.ejecutar_actualizacion_sql("UPDATE entrenamientos SET titulo = ? WHERE id = ?", ("Actualizado", id5))
+        e5, _ = database.obtener_detalle_entrenamiento(id5)
+        assert e5["titulo"] == "Actualizado"
+
+        # 5. eliminar_usuario debe limpiar sesiones_plataformas y series_laps
+        database.guardar_sesion_plataforma(u5, "coros", {"accessToken": "tok"})
+        assert database.eliminar_usuario(u5) is True
+        assert database.obtener_sesion_plataforma(u5, "coros") is None
+        conn_chk = database.get_connection()
+        assert conn_chk.execute("SELECT COUNT(*) FROM series_laps WHERE entrenamiento_id = ?", (id5,)).fetchone()[0] == 0
+        conn_chk.close()
+
+        # 6. clasificar_vueltas_sesion con None y con 8x300m lentos; calcular_splits_km parcial 40%-99%
+        clasif_none, _ = database.clasificar_vueltas_sesion([{"lap_numero": 1, "distancia_m": None, "tiempo_s": None, "ritmo_minkm": None}])
+        assert len(clasif_none) == 1
+        laps_slow_300 = [{"lap_numero": i + 1, "distancia_m": 300.0, "tiempo_s": 87.0, "ritmo_minkm": "4:50"} for i in range(4)]
+        _, res_slow = database.clasificar_vueltas_sesion(laps_slow_300)
+        assert res_slow["num_series"] == 4, f"REGRESIÓN 300m lentos clasificados como recuperación: {res_slow}"
+        splits_p = database.calcular_splits_km(10.0, 3000.0, [{"distancia_m": 5000.0, "tiempo_s": 1500.0}])
+        assert all(sp["tiempo_s"] >= 200.0 for sp in splits_p), f"REGRESIÓN splits 0:01/km: {splits_p}"
+
+        # 7. Cambio de año 2026 -> 2027 en descargar_plan_entrenador
+        html_2027 = """<html><body><table>
+          <tr><td>Semana</td><td>Lunes</td><td>Martes</td><td>Miércoles</td><td>Jueves</td><td>Viernes</td><td>Sábado</td><td>Domingo</td></tr>
+          <tr><td>28-12 al 03-01</td><td>Descanso</td><td>Rodaje 10 kms</td><td>Series 5x1000</td><td>Descanso</td><td>Rodaje 8 kms</td><td>Descanso</td><td>Long Run 20 kms</td></tr>
+          <tr><td>04-01 al 10-01</td><td>Descanso</td><td>Rodaje 12 kms</td><td>Series 4x2000</td><td>Descanso</td><td>Rodaje 10 kms</td><td>Descanso</td><td>Long Run 22 kms</td></tr>
+        </table></body></html>"""
+        class _R:
+            def __enter__(self): return self
+            def __exit__(self, *a): pass
+            def read(self): return html_2027.encode("utf-8")
+        orig_u = urllib.request.urlopen
+        urllib.request.urlopen = lambda *a, **kw: _R()
+        try:
+            dias = plan_entrenador.descargar_plan_entrenador("https://docs.google.com/document/d/test_rollover_2027_xyz/edit")
+            fechas = [d["fecha"] for d in dias]
+            assert "2027-01-01" in fechas and "2027-01-04" in fechas, f"REGRESIÓN 2026->2027: {fechas}"
+            assert "2026-01-04" not in fechas
+        finally:
+            urllib.request.urlopen = orig_u
+
+        # 8. app.py y sync_sporttracks.py: import json, guardar URL, >1MB Trees API
+        src_app = _leer_archivo("app.py")
+        assert re.search(r'^import json\b', src_app, re.MULTILINE)
+        assert "cargar_plan_y_comparativa" not in src_app
+        assert "descargar_plan_cached.clear()" in src_app
+        assert "input_doc_url_tab_plan_{usuario_id}" in src_app
+        assert "ejecutar_actualizacion_sql" in src_app
+        src_sync = _leer_archivo("sync_sporttracks.py")
+        assert "_obtener_sha_remoto(" in src_sync
+    finally:
+        database.DB_PATH = orig_db
+        os.environ.pop("AUTO_SYNC_BATCH", None)
+        if os.path.exists(tmp_db):
+            try:
+                os.remove(tmp_db)
+            except OSError:
+                pass
+        cache_fake = os.path.join(BASE_DIR, ".cache_plan_test_rollover_2027_xyz_auto.json")
+        if os.path.exists(cache_fake):
+            os.remove(cache_fake)
+        cache_fake = os.path.join(BASE_DIR, ".cache_plan_test_rollover_2027_xyz_auto.json")
+        if os.path.exists(cache_fake):
+            try:
+                os.remove(cache_fake)
+            except OSError:
+                pass
+        cache_fake = os.path.join(BASE_DIR, ".cache_plan_test_rollover_2027_xyz_auto.json")
+        if os.path.exists(cache_fake):
+            try:
+                os.remove(cache_fake)
+            except OSError:
+                pass
+        cache_fake = os.path.join(BASE_DIR, ".cache_plan_test_rollover_2027_xyz_auto.json")
+        if os.path.exists(cache_fake):
+            try:
+                os.remove(cache_fake)
+            except OSError:
+                pass
+
+
 def main():
     tests = [
         ("01. Sintaxis de todos los módulos", test_01_sintaxis_modulos),
@@ -397,6 +520,7 @@ def main():
         ("06. Persistencia de tokens Garmin/COROS/Strava", test_06_persistencia_tokens_y_nube),
         ("07. Auto-Sync multi-atleta, pull previo y cron", test_07_auto_sync_multiatleta_y_cron),
         ("08. COROS gzip, laps type==2 (cm/cs) y 5x1.000m", test_08_coros_gzip_laps_y_series_miles),
+        ("09. Oleada 1: aislamiento, 2027 rollover y >1MB", test_09_oleada1_aislamiento_2027_y_persistencia),
     ]
     for titulo, fn in tests:
         fn()
