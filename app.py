@@ -4,8 +4,10 @@ import pandas as pd
 import plotly.express as px
 import plotly.graph_objects as go
 import os
+import sys
 import json
 import html
+import hashlib
 import base64
 import tempfile
 import zipfile
@@ -50,6 +52,61 @@ def _extraer_fits_de_archivo(arch) -> List[bytes]:
             pass
         return fits
     return [raw]
+
+@st.cache_resource
+def _obtener_estado_db_remota() -> Dict[str, Any]:
+    return {"last_check": 0.0, "last_remote_sha": None}
+
+def _calcular_git_blob_sha(path: str) -> Optional[str]:
+    if not os.path.isfile(path):
+        return None
+    try:
+        with open(path, "rb") as f:
+            raw = f.read()
+        header = f"blob {len(raw)}\0".encode("ascii")
+        return hashlib.sha1(header + raw).hexdigest()
+    except Exception:
+        return None
+
+def _sincronizar_db_remota_si_hay_cambios(forzar: bool = False) -> bool:
+    """
+    Comprueba cada ~45s (o al forzar) si GitHub tiene una versión más reciente de sporttracks.db
+    (por ejemplo tras el Auto-Sync de las 21:05) y la descarga al contenedor actual.
+    """
+    estado = _obtener_estado_db_remota()
+    ahora = time.time()
+    if not forzar and (ahora - estado.get("last_check", 0.0)) < 45.0:
+        return False
+    estado["last_check"] = ahora
+
+    try:
+        import sync_sporttracks
+        remote_sha = sync_sporttracks._obtener_sha_remoto("sporttracks.db")
+        if not remote_sha:
+            return False
+
+        local_sha = _calcular_git_blob_sha(database.DB_PATH)
+        prev_remote_sha = estado.get("last_remote_sha")
+        en_nube = (not sys.platform.startswith("win")) or os.path.isdir("/mount/src")
+
+        debe_descargar = (
+            remote_sha != local_sha
+            and (en_nube or forzar or (prev_remote_sha is not None and remote_sha != prev_remote_sha))
+        )
+        if debe_descargar:
+            ok = sync_sporttracks.pull_file("sporttracks.db")
+            estado["last_remote_sha"] = remote_sha
+            if ok:
+                try:
+                    st.cache_data.clear()
+                except Exception:
+                    pass
+                return True
+        else:
+            estado["last_remote_sha"] = remote_sha
+    except Exception:
+        pass
+    return False
 
 st.set_page_config(
     page_title="Ardil Track AI - Tu historial de entrenamientos con IA",
@@ -600,6 +657,9 @@ div[data-testid="stRadio"] label:hover {{
 </style>
 """, unsafe_allow_html=True)
 
+# Sincronizar base de datos remota desde GitHub si hubo un Auto-Sync externo (p.ej. 21:05)
+_sincronizar_db_remota_si_hay_cambios()
+
 # Detección dinámica de dispositivos/plataformas conectadas
 curr_uid_chk = st.session_state.get("usuario_id_activo", 1)
 token_dir_garmin = os.path.join(os.path.dirname(__file__), ".garmin_tokens")
@@ -658,7 +718,7 @@ def _obtener_registro_auto_sync() -> Dict[int, float]:
     """Almacena en memoria del servidor la última comprobación de auto-sync por usuario_id."""
     return {}
 
-AUTO_SYNC_COOLDOWN_S = 7200  # 2 horas entre comprobaciones automáticas al abrir la app
+AUTO_SYNC_COOLDOWN_S = 1800  # 30 minutos entre comprobaciones automáticas al abrir la app
 
 def sincronizar_actividades_todas(max_acts: int = 30, u_id: Optional[int] = None, persistir_nube: bool = True) -> Tuple[int, int, str]:
     """
@@ -1573,9 +1633,14 @@ def render_tab_home_atleta():
         lbl_sync = "🔄 Sincronizar COROS" if (plat_u == "coros" or tiene_coros) else ("🔄 Sincronizar Garmin" if (plat_u == "garmin" or tiene_garmin) else "🔄 Sincronizar Strava")
         if st.button(lbl_sync, key="btn_sync_inicio", type="primary", use_container_width=True):
             with st.spinner(f"Sincronizando {lbl_sync.replace('🔄 Sincronizar ', '')}..."):
+                hubo_pull_db = _sincronizar_db_remota_si_hay_cambios(forzar=True)
                 nuevas, omitidas, detalle = sincronizar_actividades_todas()
             if nuevas > 0:
                 st.success(f"🎉 ¡Sincronizado! **{nuevas}** nuevos entrenamientos ({detalle}).")
+                time.sleep(1)
+                st.rerun()
+            elif hubo_pull_db:
+                st.success("🎉 ¡Actualizado! Descargados últimos entrenamientos sincronizados en la nube.")
                 time.sleep(1)
                 st.rerun()
             elif "No hay ninguna plataforma" in detalle or "Sin sesión activa" in detalle:
