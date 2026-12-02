@@ -1,6 +1,8 @@
 import os
 import re
 import json
+import time
+import threading
 import urllib.request
 from datetime import datetime, timedelta
 from html.parser import HTMLParser
@@ -8,6 +10,14 @@ from typing import List, Dict, Any, Tuple, Optional
 import database
 
 CONFIG_FILE = os.path.join(os.path.dirname(__file__), "config_entrenador.json")
+_PLAN_MEM_CACHE: Dict[Tuple[str, Any], Tuple[float, List[Dict[str, Any]]]] = {}
+_PLAN_CACHE_LOCK = threading.Lock()
+_PLAN_CACHE_TTL_S = 180.0
+
+def limpiar_cache_planes() -> None:
+    """Limpia la caché en memoria de documentos de planificación."""
+    with _PLAN_CACHE_LOCK:
+        _PLAN_MEM_CACHE.clear()
 
 def obtener_doc_url(usuario_id: Optional[int] = None) -> Optional[str]:
     """
@@ -210,7 +220,7 @@ def _inferir_anio_inicial_semanas(semanas_meta: List[Tuple[int, int, Optional[in
             mejor_anio = y_start
     return mejor_anio
 
-def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: Optional[int] = None) -> List[Dict[str, Any]]:
+def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: Optional[int] = None, forzar_refresco: bool = False) -> List[Dict[str, Any]]:
     """
     Descarga el documento de Google Docs en tiempo real y parsea los días de entrenamiento.
     Soporta transiciones de año (ej. 28-12 al 03-01 seguido de 04-01 al 10-01) y formatos dd-mm o dd/mm[-YYYY].
@@ -223,6 +233,13 @@ def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: Optio
     doc_id = extraer_id_documento(doc_url)
     if not doc_id:
         return []
+
+    cache_key = (doc_id, anio_defecto)
+    if not forzar_refresco:
+        with _PLAN_CACHE_LOCK:
+            cached_entry = _PLAN_MEM_CACHE.get(cache_key)
+            if cached_entry and (time.monotonic() - cached_entry[0]) < _PLAN_CACHE_TTL_S:
+                return [dict(item) for item in cached_entry[1]]
 
     cache_file = os.path.join(os.path.dirname(__file__), f".cache_plan_{doc_id}_{anio_defecto or 'auto'}.json")
 
@@ -322,6 +339,8 @@ def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: Optio
                 })
 
     if plan_dias:
+        with _PLAN_CACHE_LOCK:
+            _PLAN_MEM_CACHE[cache_key] = (time.monotonic(), [dict(item) for item in plan_dias])
         try:
             with open(cache_file, "w", encoding="utf-8") as f:
                 json.dump(plan_dias, f, ensure_ascii=False)
