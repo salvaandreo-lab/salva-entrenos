@@ -203,9 +203,9 @@ def calcular_splits_desde_detalles_garmin(
 
         desc_map = {d["key"]: d["metricsIndex"] for d in det["metricDescriptors"] if "key" in d and "metricsIndex" in d}
         dist_idx = desc_map.get("sumDistance")
-        time_idx = desc_map.get("sumMovingDuration") or desc_map.get("sumDuration")
-        elev_idx = desc_map.get("directElevation") or desc_map.get("directCorrectedElevation")
-        cad_idx = desc_map.get("directDoubleCadence") or desc_map.get("directRunCadence")
+        time_idx = next((desc_map[k] for k in ("sumMovingDuration", "sumDuration") if k in desc_map), None)
+        elev_idx = next((desc_map[k] for k in ("directElevation", "directCorrectedElevation") if k in desc_map), None)
+        cad_idx = next((desc_map[k] for k in ("directDoubleCadence", "directRunCadence") if k in desc_map), None)
 
         if dist_idx is None or time_idx is None:
             return []
@@ -258,7 +258,7 @@ def calcular_splits_desde_detalles_garmin(
             split_time = t - prev_t
             split_elev = e - prev_e
 
-            if split_dist <= 0:
+            if split_dist < 50 or split_time <= 0:
                 break
 
             pace_s = split_time / (split_dist / 1000.0)
@@ -315,6 +315,15 @@ def descargar_historial_garmin(
     guardadas = 0
     omitidas = 0
 
+    conn_chk = database.get_connection()
+    hashes_existentes = {
+        r[0] for r in conn_chk.execute(
+            "SELECT fit_hash FROM entrenamientos WHERE usuario_id = ? AND fit_hash IS NOT NULL",
+            (usuario_id,)
+        ).fetchall()
+    }
+    conn_chk.close()
+
     total_objetivo = max_actividades if max_actividades > 0 else 10000
 
     while start < total_objetivo:
@@ -329,18 +338,22 @@ def descargar_historial_garmin(
             break
 
         for act in actividades:
-            act_id = str(act.get("activityId", ""))
-            titulo = act.get("activityName", "Entrenamiento Garmin")
-            fecha_str = act.get("startTimeLocal", "")
-            tipo_sport = act.get("activityType", {}).get("typeKey", "running")
-            distancia_m = float(act.get("distance", 0.0))
-            duracion_s = int(act.get("duration", 0))
+            act_id = str(act.get("activityId") or "")
+            titulo = act.get("activityName") or "Entrenamiento Garmin"
+            fecha_str = act.get("startTimeLocal") or ""
+            act_type_obj = act.get("activityType") or {}
+            tipo_sport = act_type_obj.get("typeKey") or "running"
+            distancia_m = float(act.get("distance") or 0.0)
+            duracion_s = int(float(act.get("duration") or 0))
 
             if callback_progreso:
                 callback_progreso(guardadas + omitidas + 1, total_objetivo, f"{fecha_str[:10]} - {titulo}")
 
             # Identificador único para evitar duplicar por usuario
             fit_hash = f"garmin_u{usuario_id}_{act_id}"
+            if fit_hash in hashes_existentes:
+                omitidas += 1
+                continue
 
             datos_entreno = {
                 "fecha": fecha_str,
@@ -354,7 +367,7 @@ def descargar_historial_garmin(
                 "fc_max": act.get("maxHR"),
                 "cadencia_media": act.get("averageRunningCadenceInStepsPerMinute"),
                 "calorias": act.get("calories"),
-                "ubicacion": act.get("locationName", ""),
+                "ubicacion": act.get("locationName") or "",
                 "notas_entrenador": "",
                 "fit_hash": fit_hash
             }
@@ -363,10 +376,10 @@ def descargar_historial_garmin(
             laps = []
             try:
                 splits_data = client.get_activity_splits(act_id)
-                lap_dtos = splits_data.get("lapDTOs", [])
+                lap_dtos = (splits_data or {}).get("lapDTOs") or []
                 for i, lap in enumerate(lap_dtos, start=1):
-                    lap_dist_m = float(lap.get("distance", 0.0))
-                    lap_dur_s = float(lap.get("duration", 0.0))
+                    lap_dist_m = float(lap.get("distance") or 0.0)
+                    lap_dur_s = float(lap.get("duration") or 0.0)
                     if lap_dist_m > 0:
                         laps.append({
                             "lap_numero": i,
@@ -386,6 +399,7 @@ def descargar_historial_garmin(
             id_creado = database.guardar_entrenamiento(datos_entreno, laps, usuario_id=usuario_id)
             if id_creado:
                 guardadas += 1
+                hashes_existentes.add(fit_hash)
                 try:
                     splits_km = calcular_splits_desde_detalles_garmin(
                         client, act_id,
@@ -402,6 +416,19 @@ def descargar_historial_garmin(
         start += len(actividades)
         # Breve pausa para respetar las políticas de API de Garmin
         time.sleep(0.5)
+
+    # Re-persistir tokens si se refrescaron durante la descarga
+    try:
+        t_dir = obtener_directorio_tokens(usuario_id=usuario_id)
+        t_json = os.path.join(t_dir, "garmin_tokens.json")
+        if hasattr(client, "garth") and hasattr(client.garth, "dumps"):
+            os.makedirs(t_dir, exist_ok=True)
+            client.garth.dump(t_dir)
+        if os.path.isfile(t_json):
+            with open(t_json, "r", encoding="utf-8") as f_tok:
+                database.guardar_sesion_plataforma(usuario_id, "garmin", json.load(f_tok))
+    except Exception:
+        pass
 
     return guardadas, omitidas
 
