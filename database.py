@@ -182,7 +182,6 @@ def init_db():
         usuarios_seed = [
             (2, 'Míster (Team Ardil)', 'mister', 'entrenador', None, 'mister@teamardil.com', 'TA', None, 'garmin'),
             (1, 'Salva Andreo', 'salva', 'admin', 2, 'salva@teamardil.com', 'SA', 'https://docs.google.com/document/d/1rUeBFG0vL3ZaOXP5nxQKOPA5MVtfr_NuQWOWZ51VodM/edit?usp=sharing', 'garmin'),
-            (3, 'Atleta Compañero', 'amigo', 'atleta', 2, 'amigo@teamardil.com', 'AC', None, 'garmin'),
             (4, 'Jose Ángel', 'joseangel', 'atleta', 2, 'joseangel@teamardil.com', 'JA', 'https://docs.google.com/document/d/1FrB3aRO878XL7rPsc2T8oS4J-L3qIYemlldzFGnbuj4/edit?tab=t.0#heading=h.wfb0fq8xptvj', 'coros')
         ]
         cursor.executemany("""
