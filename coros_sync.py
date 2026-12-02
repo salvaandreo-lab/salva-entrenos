@@ -1,6 +1,8 @@
 import os
 import json
 import gzip
+import hmac
+import base64
 import hashlib
 import time
 import urllib.request
@@ -14,6 +16,78 @@ from garmin_sync import segundos_a_formato, calcular_ritmo
 
 COROS_TOKENS_DIR = os.path.join(os.path.dirname(__file__), ".coros_tokens")
 COROS_TOKENS_FILE = os.path.join(COROS_TOKENS_DIR, "coros_tokens.json")
+
+def _leer_secreto_app(nombre: str) -> str:
+    """Lee un secreto desde st.secrets, .streamlit/secrets.toml o variable de entorno."""
+    try:
+        import streamlit as st
+        if hasattr(st, "secrets") and nombre in st.secrets:
+            val = str(st.secrets[nombre]).strip()
+            if val:
+                return val
+    except Exception:
+        pass
+
+    secrets_path = os.path.join(os.path.dirname(__file__), ".streamlit", "secrets.toml")
+    if os.path.isfile(secrets_path):
+        try:
+            with open(secrets_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    ls = line.strip()
+                    if ls.startswith(nombre) and "=" in ls:
+                        k, v = ls.split("=", 1)
+                        if k.strip() == nombre:
+                            val = v.strip().strip('"').strip("'")
+                            if val:
+                                return val
+        except Exception:
+            pass
+
+    return os.getenv(nombre, "").strip()
+
+def _cifrar_pwd_hash(pwd_hash: str, clave_secreta: str) -> Optional[str]:
+    """Cifra e integra HMAC para pwd_hash usando únicamente una clave en Secrets/Entorno (nunca en repo público)."""
+    if not pwd_hash or not clave_secreta:
+        return None
+    iv = os.urandom(16)
+    enc_key = hashlib.sha256(clave_secreta.encode("utf-8") + b"|enc|" + iv).digest()
+    mac_key = hashlib.sha256(clave_secreta.encode("utf-8") + b"|mac|" + iv).digest()
+    pt = pwd_hash.encode("utf-8")
+    stream = bytearray()
+    ctr = 0
+    while len(stream) < len(pt):
+        stream.extend(hashlib.sha256(enc_key + ctr.to_bytes(4, "big")).digest())
+        ctr += 1
+    ct = bytes(a ^ b for a, b in zip(pt, stream[:len(pt)]))
+    tag = hmac.new(mac_key, iv + ct, hashlib.sha256).digest()
+    return base64.urlsafe_b64encode(iv + tag + ct).decode("ascii")
+
+def _descifrar_pwd_hash(token_enc: str, clave_secreta: str) -> Optional[str]:
+    """Descifra pwd_hash verificado con HMAC."""
+    if not token_enc or not clave_secreta:
+        return None
+    try:
+        raw = base64.urlsafe_b64decode(token_enc.encode("ascii"))
+        if len(raw) < 49:
+            return None
+        iv, tag, ct = raw[:16], raw[16:48], raw[48:]
+        mac_key = hashlib.sha256(clave_secreta.encode("utf-8") + b"|mac|" + iv).digest()
+        if not hmac.compare_digest(tag, hmac.new(mac_key, iv + ct, hashlib.sha256).digest()):
+            return None
+        enc_key = hashlib.sha256(clave_secreta.encode("utf-8") + b"|enc|" + iv).digest()
+        stream = bytearray()
+        ctr = 0
+        while len(stream) < len(ct):
+            stream.extend(hashlib.sha256(enc_key + ctr.to_bytes(4, "big")).digest())
+            ctr += 1
+        pt = bytes(a ^ b for a, b in zip(ct, stream[:len(ct)]))
+        return pt.decode("utf-8")
+    except Exception:
+        return None
+
+def _es_error_token_coros(exc_o_msg: Any) -> bool:
+    txt = str(exc_o_msg or "").lower()
+    return ("result=1019" in txt) or ("access token is invalid" in txt) or ("token" in txt and ("invalid" in txt or "expir" in txt or "caduc" in txt))
 
 def _decodificar_respuesta_json(resp) -> Dict[str, Any]:
     """Lee una respuesta HTTP de COROS descomprimiendo gzip si el servidor lo envía."""
@@ -96,15 +170,102 @@ def guardar_tokens_coros(data: Dict[str, Any], usuario_id: Optional[int] = None)
     except Exception as e:
         print(f"Aviso al guardar sesión COROS en SQLite: {e}")
 
+def _ruta_creds_coros(usuario_id: int) -> str:
+    os.makedirs(COROS_TOKENS_DIR, exist_ok=True)
+    return os.path.join(COROS_TOKENS_DIR, f"coros_creds_u{usuario_id}.json")
+
+def _guardar_credenciales_renovacion_coros(usuario_id: int, account: str, pwd_hash: str, region_key: str) -> Optional[str]:
+    """
+    Guarda credenciales de auto-renovación SOLO en disco local gitignored (.coros_tokens/)
+    y devuelve versión cifrada únicamente si existe SPORTTRACKS_SECRET_KEY en Secrets/Entorno.
+    """
+    if not account or not pwd_hash:
+        return None
+    try:
+        with open(_ruta_creds_coros(usuario_id), "w", encoding="utf-8") as f:
+            json.dump({"account": account, "pwd_hash": pwd_hash, "region": region_key}, f, indent=2)
+    except Exception:
+        pass
+
+    clave_sec = _leer_secreto_app("SPORTTRACKS_SECRET_KEY") or _leer_secreto_app("COROS_CREDS_KEY")
+    if clave_sec:
+        return _cifrar_pwd_hash(pwd_hash, clave_sec)
+    return None
+
+def _obtener_credenciales_renovacion_coros(usuario_id: Optional[int] = None) -> Optional[Dict[str, str]]:
+    """
+    Busca credenciales de auto-renovación para COROS en:
+    1) Secrets / variables de entorno (COROS_EMAIL_U{id} + COROS_PASS_U{id} o COROS_PWD_HASH_U{id} o COROS_ACCOUNTS_JSON)
+    2) Archivo local gitignored (.coros_tokens/coros_creds_u{id}.json)
+    3) pwd_enc cifrado en SQLite si existe SPORTTRACKS_SECRET_KEY
+    """
+    uid = usuario_id if usuario_id is not None else 1
+
+    # 1. Secrets / variables de entorno por atleta
+    acc_sec = _leer_secreto_app(f"COROS_EMAIL_U{uid}")
+    pwd_sec = _leer_secreto_app(f"COROS_PASS_U{uid}")
+    hash_sec = _leer_secreto_app(f"COROS_PWD_HASH_U{uid}")
+    reg_sec = _leer_secreto_app(f"COROS_REGION_U{uid}") or "eu"
+    if acc_sec and (pwd_sec or hash_sec):
+        return {
+            "account": acc_sec,
+            "pwd_hash": hash_sec or hashlib.md5(pwd_sec.encode("utf-8")).hexdigest(),
+            "region": reg_sec
+        }
+
+    raw_accounts = _leer_secreto_app("COROS_ACCOUNTS_JSON")
+    if raw_accounts:
+        try:
+            cuentas = json.loads(raw_accounts)
+            u_obj = cuentas.get(str(uid))
+            if not u_obj:
+                u_info = database.obtener_usuario_por_id(uid)
+                if u_info and u_info.get("alias"):
+                    u_obj = cuentas.get(str(u_info["alias"]).lower())
+            if isinstance(u_obj, dict) and u_obj.get("account") and (u_obj.get("password") or u_obj.get("pwd_hash")):
+                ph = u_obj.get("pwd_hash") or hashlib.md5(str(u_obj["password"]).encode("utf-8")).hexdigest()
+                return {"account": u_obj["account"], "pwd_hash": ph, "region": u_obj.get("region") or "eu"}
+        except Exception:
+            pass
+
+    # 2. Archivo local gitignored
+    f_creds = _ruta_creds_coros(uid)
+    if os.path.isfile(f_creds):
+        try:
+            with open(f_creds, "r", encoding="utf-8") as f:
+                c = json.load(f)
+            if c.get("account") and c.get("pwd_hash"):
+                return {"account": c["account"], "pwd_hash": c["pwd_hash"], "region": c.get("region") or "eu"}
+        except Exception:
+            pass
+
+    # 3. pwd_enc cifrado dentro de la sesión guardada si existe clave secreta
+    clave_sec = _leer_secreto_app("SPORTTRACKS_SECRET_KEY") or _leer_secreto_app("COROS_CREDS_KEY")
+    if clave_sec:
+        toks = obtener_tokens_guardados(usuario_id=uid)
+        if toks and toks.get("account") and toks.get("pwd_enc"):
+            ph = _descifrar_pwd_hash(toks["pwd_enc"], clave_sec)
+            if ph:
+                return {"account": toks["account"], "pwd_hash": ph, "region": toks.get("region") or "eu"}
+
+    return None
+
+def tiene_autorenovacion_coros(usuario_id: Optional[int] = None) -> bool:
+    """Indica si este atleta tiene habilitada la renovación automática silenciosa de COROS."""
+    return _obtener_credenciales_renovacion_coros(usuario_id=usuario_id) is not None
+
 def cerrar_sesion_coros(usuario_id: Optional[int] = None):
     """Elimina la sesión guardada de COROS en disco y en SQLite para el atleta correspondiente."""
     uid = usuario_id if usuario_id is not None else 1
-    f_user = os.path.join(COROS_TOKENS_DIR, f"coros_tokens_u{uid}.json")
-    if os.path.isfile(f_user):
-        try:
-            os.remove(f_user)
-        except Exception:
-            pass
+    for path_del in (
+        os.path.join(COROS_TOKENS_DIR, f"coros_tokens_u{uid}.json"),
+        os.path.join(COROS_TOKENS_DIR, f"coros_creds_u{uid}.json"),
+    ):
+        if os.path.isfile(path_del):
+            try:
+                os.remove(path_del)
+            except Exception:
+                pass
 
     try:
         database.eliminar_sesion_plataforma(uid, "coros")
@@ -117,16 +278,20 @@ def cerrar_sesion_coros(usuario_id: Optional[int] = None):
         except Exception:
             pass
 
-def iniciar_sesion_coros(account: str, password: str, region_key: str = "eu", usuario_id: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
-    """
-    Inicia sesión en COROS Training Hub utilizando el endpoint de autenticación.
-    Hashea la contraseña con MD5 como requiere la API de COROS.
-    """
-    account = account.strip()
-    if not account or not password:
+def _autenticar_con_hash_coros(
+    account: str,
+    pwd_hash: str,
+    region_key: str = "eu",
+    usuario_id: Optional[int] = None,
+    recordar_renovacion: bool = True,
+    _fallback_global: bool = True
+) -> Tuple[bool, str, Dict[str, Any]]:
+    """Autentica contra COROS Training Hub usando el hash MD5 de la contraseña y persiste el token."""
+    account = (account or "").strip()
+    if not account or not pwd_hash:
         return False, "Debes introducir email y contraseña.", {}
 
-    pwd_hash = hashlib.md5(password.encode("utf-8")).hexdigest()
+    target_uid = usuario_id if usuario_id is not None else 1
     reg_info = REGIONS.get(region_key, REGIONS["eu"])
     api_base = reg_info["api_base"]
     login_url = f"{api_base}/account/login"
@@ -159,16 +324,19 @@ def iniciar_sesion_coros(account: str, password: str, region_key: str = "eu", us
                 "nickname": nick,
                 "region": region_key,
                 "api_base": api_base,
-                "usuario_id": usuario_id,
+                "usuario_id": target_uid,
                 "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             }
-            guardar_tokens_coros(sesion_info, usuario_id=usuario_id)
+            if recordar_renovacion:
+                pwd_enc = _guardar_credenciales_renovacion_coros(target_uid, account, pwd_hash, region_key)
+                if pwd_enc:
+                    sesion_info["pwd_enc"] = pwd_enc
+            guardar_tokens_coros(sesion_info, usuario_id=target_uid)
             return True, f"¡Sesión iniciada con éxito! Usuario: {nick}", sesion_info
         else:
             msg = res_data.get("message") or "Credenciales incorrectas o región no coincidente."
-            # Si falló en EU, intentar automáticamente en Global
-            if region_key == "eu":
-                return iniciar_sesion_coros(account, password, region_key="global", usuario_id=usuario_id)
+            if region_key == "eu" and _fallback_global:
+                return _autenticar_con_hash_coros(account, pwd_hash, region_key="global", usuario_id=target_uid, recordar_renovacion=recordar_renovacion, _fallback_global=False)
             return False, f"Error al conectar con COROS: {msg}", {}
 
     except urllib.error.HTTPError as e:
@@ -176,6 +344,38 @@ def iniciar_sesion_coros(account: str, password: str, region_key: str = "eu", us
         return False, f"Error HTTP {e.code} al conectar con COROS: {err_msg}", {}
     except Exception as e:
         return False, f"Excepción de conexión con COROS: {str(e)}", {}
+
+def renovar_sesion_coros_automatica(usuario_id: Optional[int] = None) -> Tuple[bool, str, Dict[str, Any]]:
+    """Renueva silenciosamente el accessToken de COROS usando credenciales locales/Secrets sin intervención del usuario."""
+    uid = usuario_id if usuario_id is not None else 1
+    creds = _obtener_credenciales_renovacion_coros(usuario_id=uid)
+    if not creds:
+        return False, "No hay credenciales guardadas para auto-renovación de COROS.", {}
+    return _autenticar_con_hash_coros(
+        creds["account"],
+        creds["pwd_hash"],
+        region_key=creds.get("region") or "eu",
+        usuario_id=uid,
+        recordar_renovacion=True
+    )
+
+def iniciar_sesion_coros(account: str, password: str, region_key: str = "eu", usuario_id: Optional[int] = None, recordar_renovacion: bool = True) -> Tuple[bool, str, Dict[str, Any]]:
+    """
+    Inicia sesión en COROS Training Hub utilizando el endpoint de autenticación.
+    Hashea la contraseña con MD5 como requiere la API de COROS.
+    """
+    account = (account or "").strip()
+    if not account or not password:
+        return False, "Debes introducir email y contraseña.", {}
+
+    pwd_hash = hashlib.md5(password.encode("utf-8")).hexdigest()
+    return _autenticar_con_hash_coros(
+        account,
+        pwd_hash,
+        region_key=region_key,
+        usuario_id=usuario_id,
+        recordar_renovacion=recordar_renovacion
+    )
 
 def consultar_actividades_coros(
     api_base: str,
@@ -521,7 +721,11 @@ def sincronizar_actividades_coros(
     """
     tokens = obtener_tokens_guardados(usuario_id=usuario_id)
     if not tokens or not tokens.get("accessToken"):
-        return {"status": "error", "mensaje": "No hay ninguna sesión activa de COROS. Inicia sesión primero.", "nuevos": 0}
+        ok_init, _, tokens_init = renovar_sesion_coros_automatica(usuario_id=usuario_id)
+        if ok_init and tokens_init.get("accessToken"):
+            tokens = tokens_init
+        else:
+            return {"status": "error", "mensaje": "No hay ninguna sesión activa de COROS. Inicia sesión primero.", "nuevos": 0}
 
     api_base = tokens.get("api_base", REGIONS["eu"]["api_base"])
     token = tokens["accessToken"]
@@ -546,6 +750,7 @@ def sincronizar_actividades_coros(
     ya_existentes = 0
     consecutivos_existentes = 0
     total_analizadas = 0
+    reintento_auth = False
 
     end_day = datetime.now().strftime("%Y%m%d")
     start_day = "20150101"
@@ -560,6 +765,21 @@ def sincronizar_actividades_coros(
                 end_day=end_day
             )
         except Exception as e:
+            if not reintento_auth and _es_error_token_coros(e):
+                ok_ren, _, new_tokens = renovar_sesion_coros_automatica(usuario_id=usuario_id)
+                if ok_ren and new_tokens.get("accessToken"):
+                    tokens = new_tokens
+                    token = new_tokens["accessToken"]
+                    api_base = new_tokens.get("api_base", api_base)
+                    reintento_auth = True
+                    continue
+                if page == 1:
+                    return {
+                        "status": "error",
+                        "mensaje": "COROS error: La sesión caducó (result=1019) y falta clave de auto-renovación en este entorno. Ve a 'Personal -> Sincronizar Coros -> Renovar sesión' (sin cerrar sesión) para reactivarla.",
+                        "nuevos": 0,
+                        "codigo": "1019"
+                    }
             if page == 1:
                 return {"status": "error", "mensaje": f"Error al consultar actividades en COROS: {e}", "nuevos": 0}
             break
