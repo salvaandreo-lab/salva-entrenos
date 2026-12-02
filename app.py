@@ -3408,13 +3408,18 @@ def render_sincronizar_coros():
 
     sesion_coros = coros_sync.obtener_tokens_guardados(usuario_id=usuario_id)
     if sesion_coros:
+        auto_ren_ok = coros_sync.tiene_autorenovacion_coros(usuario_id=usuario_id)
         st.success(f"✅ **Sesión de COROS activa:** `{sesion_coros.get('account')}` (Región: {sesion_coros.get('region', 'eu').upper()})")
+        if auto_ren_ok:
+            st.caption("🤖 **Renovación automática activada:** si COROS caduca el token, se renovará solo en segundo plano sin cerrar sesión.")
+        else:
+            st.warning("⚠️ **Renovación automática aún no activada en este entorno:** introduce la contraseña una sola vez abajo en **'🔄 Renovar sesión COROS'** (sin cerrar sesión) para que no vuelva a caducar.")
         if sesion_coros.get("last_sync"):
             st.caption(f"🕒 Última sincronización: {sesion_coros.get('last_sync')}")
 
         col_sync1, col_sync2, col_logout = st.columns([2.5, 2.5, 1.2])
         with col_sync1:
-            if st.button("🔄 Sincronizar Nuevos (Rápido)", type="primary", key="btn_sync_coros_inc", use_container_width=True):
+            if st.button("🔄 Sincronizar Nuevos (Rápido)", type="primary", key=f"btn_sync_coros_inc_{usuario_id}", use_container_width=True):
                 st_text = st.empty()
 
                 def update_coros_p(act, tot, name):
@@ -3433,7 +3438,7 @@ def render_sincronizar_coros():
                     st.error(res["mensaje"])
 
         with col_sync2:
-            if st.button("📥 Descargar Historial Completo", key="btn_sync_coros_full", use_container_width=True,
+            if st.button("📥 Descargar Historial Completo", key=f"btn_sync_coros_full_{usuario_id}", use_container_width=True,
                          help="Descarga todas las actividades históricas desde el inicio de tu cuenta de COROS."):
                 st_text = st.empty()
 
@@ -3453,13 +3458,40 @@ def render_sincronizar_coros():
                     st.error(res["mensaje"])
 
         with col_logout:
-            if st.button("🚪 Cerrar sesión", use_container_width=True):
+            if st.button("🚪 Cerrar sesión", key=f"btn_logout_coros_{usuario_id}", use_container_width=True):
                 coros_sync.cerrar_sesion_coros(usuario_id=usuario_id)
                 st.success("Sesión cerrada correctamente.")
                 st.rerun()
+
+        with st.expander("🔄 Renovar sesión COROS / activar auto-renovación (sin cerrar sesión)", expanded=(not auto_ren_ok)):
+            with st.form(f"form_coros_renovar_{usuario_id}"):
+                r_email = st.text_input("Email / Cuenta COROS:", value=sesion_coros.get("account") or "")
+                r_pass = st.text_input("Contraseña COROS:", type="password")
+                reg_act = (sesion_coros.get("region") or "eu").lower()
+                r_reg = st.selectbox(
+                    "Servidor / Región:",
+                    options=["eu", "global"],
+                    index=0 if reg_act == "eu" else 1,
+                    format_func=lambda x: "Europa (trainingeu.coros.com)" if x == "eu" else "Global / América (training.coros.com)"
+                )
+                r_rec = st.checkbox("🤖 Guardar renovación automática (evita tener que volver a iniciar sesión)", value=True)
+                submit_ren = st.form_submit_button("🔄 Renovar ahora sin cerrar sesión", type="primary")
+                if submit_ren:
+                    if not r_email or not r_pass:
+                        st.error("Introduce email y contraseña de COROS.")
+                    else:
+                        with st.spinner("Renovando token de COROS..."):
+                            ok, msg, _ = coros_sync.iniciar_sesion_coros(
+                                r_email, r_pass, region_key=r_reg, usuario_id=usuario_id, recordar_renovacion=r_rec
+                            )
+                            if ok:
+                                st.success(f"{msg} (Auto-renovación {'activada' if r_rec else 'no guardada'}).")
+                                st.rerun()
+                            else:
+                                st.error(msg)
     else:
         st.markdown("#### 🔑 Iniciar Sesión en COROS Training Hub")
-        with st.form("form_coros_login"):
+        with st.form(f"form_coros_login_{usuario_id}"):
             c_email = st.text_input("Email / Cuenta COROS:", placeholder="ejemplo@email.com")
             c_pass = st.text_input("Contraseña COROS:", type="password")
             c_reg = st.selectbox(
@@ -3467,6 +3499,7 @@ def render_sincronizar_coros():
                 options=["eu", "global"],
                 format_func=lambda x: "Europa (trainingeu.coros.com)" if x == "eu" else "Global / América (training.coros.com)"
             )
+            c_rec = st.checkbox("🤖 Activar renovación automática (evita que vuelva a caducar)", value=True)
             submit_coros = st.form_submit_button("Conectar con COROS", type="primary")
 
             if submit_coros:
@@ -3474,7 +3507,9 @@ def render_sincronizar_coros():
                     st.error("Por favor, introduce tu email y contraseña de COROS.")
                 else:
                     with st.spinner("Conectando y autenticando con COROS Training Hub..."):
-                        ok, msg, _ = coros_sync.iniciar_sesion_coros(c_email, c_pass, region_key=c_reg, usuario_id=usuario_id)
+                        ok, msg, _ = coros_sync.iniciar_sesion_coros(
+                            c_email, c_pass, region_key=c_reg, usuario_id=usuario_id, recordar_renovacion=c_rec
+                        )
                         if ok:
                             st.success(msg)
                             st.rerun()
