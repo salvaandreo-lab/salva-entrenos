@@ -107,8 +107,13 @@ REGIONS = {
     }
 }
 
+def _marca_tiempo_sesion(d: Optional[Dict[str, Any]]) -> str:
+    if not isinstance(d, dict):
+        return ""
+    return str(d.get("saved_at") or d.get("last_sync") or "")
+
 def obtener_tokens_guardados(usuario_id: Optional[int] = None, *args, **kwargs) -> Optional[Dict[str, Any]]:
-    """Devuelve los datos de sesión de COROS para el atleta correspondiente, consultando disco y base de datos persistente."""
+    """Devuelve los datos de sesión de COROS para el atleta correspondiente, priorizando la versión más reciente entre SQLite y disco."""
     uid = usuario_id if usuario_id is not None else kwargs.get("usuario_id")
     if uid is None and len(args) > 0 and isinstance(args[0], int):
         uid = args[0]
@@ -117,26 +122,38 @@ def obtener_tokens_guardados(usuario_id: Optional[int] = None, *args, **kwargs) 
     os.makedirs(COROS_TOKENS_DIR, exist_ok=True)
     f_user = os.path.join(COROS_TOKENS_DIR, f"coros_tokens_u{target_uid}.json")
 
-    # 1. Comprobar archivo específico en disco
+    disk_tokens = None
     if os.path.isfile(f_user):
         try:
             with open(f_user, "r", encoding="utf-8") as f:
                 d = json.load(f)
                 if d.get("accessToken"):
-                    return d
+                    disk_tokens = d
         except Exception:
             pass
 
-    # 2. Si no está en disco (reinicio de Streamlit Cloud), recuperar de SQLite permanente
+    db_tokens = None
     try:
-        db_tokens = database.obtener_sesion_plataforma(target_uid, "coros")
-        if db_tokens and db_tokens.get("accessToken"):
-            # Restaurar el archivo en disco para operaciones subsiguientes
-            with open(f_user, "w", encoding="utf-8") as f:
-                json.dump(db_tokens, f, indent=2)
-            return db_tokens
+        cand = database.obtener_sesion_plataforma(target_uid, "coros")
+        if cand and cand.get("accessToken"):
+            db_tokens = cand
     except Exception:
         pass
+
+    if db_tokens and (
+        not disk_tokens
+        or _marca_tiempo_sesion(db_tokens) >= _marca_tiempo_sesion(disk_tokens)
+    ):
+        if db_tokens != disk_tokens:
+            try:
+                with open(f_user, "w", encoding="utf-8") as f:
+                    json.dump(db_tokens, f, indent=2)
+            except Exception:
+                pass
+        return db_tokens
+
+    if disk_tokens:
+        return disk_tokens
 
     # 3. Comprobar si coros_tokens.json es de este usuario o es usuario 1
     if os.path.isfile(COROS_TOKENS_FILE):
