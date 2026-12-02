@@ -710,6 +710,7 @@ def test_13_sync_nube_blob_y_dedup_garmin():
     import json
     import database
     import coros_sync
+    import strava_sync
 
     # 1. Deduplicación de formato legacy garmin_connect_<id> frente a garmin_u1_<id>
     fd, tmp_db = tempfile.mkstemp(suffix=".db")
@@ -729,7 +730,7 @@ def test_13_sync_nube_blob_y_dedup_garmin():
         }, [], usuario_id=1)
         assert id_orig is not None and id_dup is None, f"REGRESIÓN duplicado garmin_connect_: orig={id_orig}, dup={id_dup}"
 
-        # 2. coros_sync.obtener_tokens_guardados debe priorizar SQLite si es más reciente que el caché en disco
+        # 2. coros_sync y strava_sync deben priorizar SQLite si es más reciente que el caché en disco
         uid_t = 98
         f_tok = os.path.join(coros_sync.COROS_TOKENS_DIR, f"coros_tokens_u{uid_t}.json")
         os.makedirs(coros_sync.COROS_TOKENS_DIR, exist_ok=True)
@@ -739,11 +740,25 @@ def test_13_sync_nube_blob_y_dedup_garmin():
             "account": "t@c.com", "accessToken": "FRESH_DB", "saved_at": "2026-12-02 18:30:00"
         })
         tok = coros_sync.obtener_tokens_guardados(usuario_id=uid_t)
-        assert tok and tok["accessToken"] == "FRESH_DB", f"REGRESIÓN disco pisó token fresco de SQLite: {tok}"
+        assert tok and tok["accessToken"] == "FRESH_DB", f"REGRESIÓN disco pisó token fresco COROS de SQLite: {tok}"
+
+        f_str = os.path.join(strava_sync.STRAVA_TOKENS_DIR, f"strava_tokens_u{uid_t}.json")
+        os.makedirs(strava_sync.STRAVA_TOKENS_DIR, exist_ok=True)
+        with open(f_str, "w", encoding="utf-8") as f:
+            json.dump({"access_token": "OLD_STRAVA", "saved_at": "2026-11-24 12:00:00"}, f)
+        database.guardar_sesion_plataforma(uid_t, "strava", {
+            "access_token": "FRESH_STRAVA", "saved_at": "2026-12-02 18:30:00"
+        })
+        tok_s = strava_sync.obtener_tokens_strava(usuario_id=uid_t)
+        assert tok_s and tok_s["access_token"] == "FRESH_STRAVA", f"REGRESIÓN disco pisó token fresco Strava de SQLite: {tok_s}"
     finally:
         database.DB_PATH = orig_db
         os.environ.pop("AUTO_SYNC_BATCH", None)
-        for p in (tmp_db, os.path.join(coros_sync.COROS_TOKENS_DIR, "coros_tokens_u98.json")):
+        for p in (
+            tmp_db,
+            os.path.join(coros_sync.COROS_TOKENS_DIR, "coros_tokens_u98.json"),
+            os.path.join(strava_sync.STRAVA_TOKENS_DIR, "strava_tokens_u98.json"),
+        ):
             if os.path.exists(p):
                 try:
                     os.remove(p)
@@ -753,7 +768,9 @@ def test_13_sync_nube_blob_y_dedup_garmin():
     src_app = _leer_archivo("app.py")
     assert "_sincronizar_db_remota_si_hay_cambios" in src_app and "_calcular_git_blob_sha" in src_app
     src_garmin = _leer_archivo("garmin_sync.py")
-    assert "ids_garmin_existentes" in src_garmin
+    assert "ids_garmin_existentes" in src_garmin and "SELECT actualizado_en FROM sesiones_plataformas" in src_garmin
+    src_sync = _leer_archivo("sync_sporttracks.py")
+    assert 'SELECT COUNT(*) FROM usuarios' in src_sync
 
 
 def main():
