@@ -73,8 +73,8 @@ def _obtener_sha_remoto(clean_path: str, branch: str = "main"):
         return None
     return None
 
-def sync_file(file_name, commit_msg=None, branch="main"):
-    local_path = os.path.join(BASE_DIR, file_name)
+def sync_file(file_name, commit_msg=None, branch="main", local_source_path=None):
+    local_path = local_source_path or os.path.join(BASE_DIR, file_name)
     if not os.path.isfile(local_path):
         print(f"Error: {local_path} no existe.")
         return False
@@ -126,7 +126,7 @@ def sync_file(file_name, commit_msg=None, branch="main"):
             return False
     return False
 
-def pull_file(file_name, branch="main"):
+def pull_file(file_name, branch="main", local_dest_path=None):
     """Descarga la versión más reciente de un archivo desde GitHub sin caché CDN (vía Git Trees + Blobs API)."""
     clean_path = file_name.replace("\\", "/")
     tree_url = f"https://api.github.com/repos/{REPO}/git/trees/{urllib.parse.quote(branch)}"
@@ -150,7 +150,7 @@ def pull_file(file_name, branch="main"):
             blob_data = json.loads(resp.read().decode("utf-8"))
 
         raw_bytes = base64.b64decode(blob_data["content"])
-        local_path = os.path.join(BASE_DIR, file_name)
+        local_path = local_dest_path or os.path.join(BASE_DIR, file_name)
         tmp_path = local_path + ".tmp"
         with open(tmp_path, "wb") as f:
             f.write(raw_bytes)
