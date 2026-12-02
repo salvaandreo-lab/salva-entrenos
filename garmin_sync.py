@@ -323,6 +323,10 @@ def descargar_historial_garmin(
         ).fetchall()
     }
     conn_chk.close()
+    ids_garmin_existentes = {
+        h.split("_")[-1] for h in hashes_existentes
+        if h.startswith("garmin_") and "_" in h
+    }
 
     total_objetivo = max_actividades if max_actividades > 0 else 10000
 
@@ -349,9 +353,9 @@ def descargar_historial_garmin(
             if callback_progreso:
                 callback_progreso(guardadas + omitidas + 1, total_objetivo, f"{fecha_str[:10]} - {titulo}")
 
-            # Identificador único para evitar duplicar por usuario
+            # Identificador único para evitar duplicar por usuario (incluye formato legacy garmin_connect_<id>)
             fit_hash = f"garmin_u{usuario_id}_{act_id}"
-            if fit_hash in hashes_existentes:
+            if fit_hash in hashes_existentes or (act_id and act_id in ids_garmin_existentes):
                 omitidas += 1
                 continue
 
@@ -400,6 +404,8 @@ def descargar_historial_garmin(
             if id_creado:
                 guardadas += 1
                 hashes_existentes.add(fit_hash)
+                if act_id:
+                    ids_garmin_existentes.add(act_id)
                 try:
                     splits_km = calcular_splits_desde_detalles_garmin(
                         client, act_id,
