@@ -1231,11 +1231,11 @@ def render_monitor_equipo():
             f"⏳ Pendientes ({pendientes_hoy})"
         ]
         if hasattr(st, "segmented_control"):
-            filtro_sel = st.segmented_control("Filtrar:", filtro_opciones, default=filtro_opciones[0], label_visibility="collapsed")
+            filtro_sel = st.segmented_control("Filtrar:", filtro_opciones, default=filtro_opciones[0], label_visibility="collapsed", key="mister_filtro_estado")
         else:
-            filtro_sel = st.radio("Filtrar:", filtro_opciones, horizontal=True, label_visibility="collapsed")
+            filtro_sel = st.radio("Filtrar:", filtro_opciones, horizontal=True, label_visibility="collapsed", key="mister_filtro_estado")
     with buscador_col:
-        texto_busqueda = st.text_input("🔍 Buscar atleta...", placeholder="Escribe el nombre de un atleta...", label_visibility="collapsed")
+        texto_busqueda = st.text_input("🔍 Buscar atleta...", placeholder="Escribe el nombre de un atleta...", label_visibility="collapsed", key="mister_buscar_atleta")
 
     # Filtrar lista de atletas
     atletas_mostrar = []
@@ -1269,25 +1269,29 @@ def render_monitor_equipo():
         plataformas = a.get("plataformas", [])
 
         plataforma_txt = " · ".join(plataformas) if plataformas else "Sin vincular"
+        avatar_esc = html.escape(str(avatar))
+        nombre_esc = html.escape(str(nombre))
+        plat_esc = html.escape(str(plataforma_txt))
 
         col_avatar, col_entreno, col_semana_btn = st.columns([2.6, 5.2, 2.2])
 
         with col_avatar:
             st.markdown(
                 f'<div style="display: flex; align-items: center; gap: 14px; padding: 10px 0;">'
-                f'<div style="width: 48px; height: 48px; border-radius: 50%; background: linear-gradient(135deg, #007CC3 0%, #004C75 100%); color: white; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 16px; box-shadow: 0 2px 8px rgba(0, 124, 195, 0.25); flex-shrink: 0;">{avatar}</div>'
-                f'<div><div style="font-size: 16.5px; font-weight: 800; color: #0F172A; line-height: 1.2;">{nombre}</div>'
+                f'<div style="width: 48px; height: 48px; border-radius: 50%; background: linear-gradient(135deg, #007CC3 0%, #004C75 100%); color: white; display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 16px; box-shadow: 0 2px 8px rgba(0, 124, 195, 0.25); flex-shrink: 0;">{avatar_esc}</div>'
+                f'<div><div style="font-size: 16.5px; font-weight: 800; color: #0F172A; line-height: 1.2;">{nombre_esc}</div>'
                 f'<div style="font-size: 12px; color: #64748B; margin-top: 3px;">'
                 f'<span style="display: inline-block; width: 7px; height: 7px; border-radius: 50%; background: {"#10B981" if plataformas else "#94A3B8"}; margin-right: 4px;"></span>'
-                f'{plataforma_txt}</div></div></div>',
+                f'{plat_esc}</div></div></div>',
                 unsafe_allow_html=True
             )
 
         with col_entreno:
             if entreno_hoy:
-                hora_txt = f" a las {entreno_hoy['hora']}" if entreno_hoy.get('hora') else ""
-                origen_badge = f"<span style='background: #E0F2FE; color: #0369A1; font-weight: 700; font-size: 11px; padding: 2px 7px; border-radius: 6px; margin-left: 6px;'>{entreno_hoy['origen']}</span>" if entreno_hoy.get('origen') else ""
+                hora_txt = f" a las {html.escape(str(entreno_hoy['hora']))}" if entreno_hoy.get('hora') else ""
+                origen_badge = f"<span style='background: #E0F2FE; color: #0369A1; font-weight: 700; font-size: 11px; padding: 2px 7px; border-radius: 6px; margin-left: 6px;'>{html.escape(str(entreno_hoy['origen']))}</span>" if entreno_hoy.get('origen') else ""
                 fc_txt = f"<span style='color: #E11D48; font-weight: 700;'> ♥ {entreno_hoy['fc']} ppm</span>" if entreno_hoy.get('fc') else ""
+                tit_hoy_esc = html.escape(str(entreno_hoy.get("titulo") or "Entrenamiento"))
 
                 st.markdown(
                     f'<div style="background: #F0FDF4; border: 1.5px solid #86EFAC; border-radius: 12px; padding: 10px 14px; margin: 4px 0;">'
@@ -1298,10 +1302,10 @@ def render_monitor_equipo():
                     f'</div></div>'
                     f'<div style="display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;">'
                     f'<span style="font-size: 20px; font-weight: 800; color: #065F46;">{entreno_hoy["km"]} km</span>'
-                    f'<span style="font-size: 15px; font-weight: 700; color: #047857;">⏱️ {entreno_hoy["tiempo"]}</span>'
-                    f'<span style="font-size: 15px; font-weight: 700; color: #047857;">⚡ {entreno_hoy["ritmo"]} <span style="font-size: 11px; font-weight: 500;">min/km</span></span>'
+                    f'<span style="font-size: 15px; font-weight: 700; color: #047857;">⏱️ {html.escape(str(entreno_hoy["tiempo"]))}</span>'
+                    f'<span style="font-size: 15px; font-weight: 700; color: #047857;">⚡ {html.escape(str(entreno_hoy["ritmo"]))} <span style="font-size: 11px; font-weight: 500;">min/km</span></span>'
                     f'{fc_txt}</div>'
-                    f'<div style="font-size: 12.5px; color: #166534; font-weight: 600; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{entreno_hoy["titulo"]}</div>'
+                    f'<div style="font-size: 12.5px; color: #166534; font-weight: 600; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis;">{tit_hoy_esc}</div>'
                     f'</div>',
                     unsafe_allow_html=True
                 )
@@ -1310,12 +1314,12 @@ def render_monitor_equipo():
                 plan_tit = plan_hoy.get("titulo") if plan_hoy else None
 
                 if plan_tit:
-                    plan_html = f"<div style='font-size: 13px; color: #92400E; font-weight: 700; margin-top: 2px;'>🎯 Plan hoy: <span style='color: #B45309;'>{plan_tit}</span></div>"
+                    plan_html = f"<div style='font-size: 13px; color: #92400E; font-weight: 700; margin-top: 2px;'>🎯 Plan hoy: <span style='color: #B45309;'>{html.escape(str(plan_tit))}</span></div>"
                 else:
                     plan_html = "<div style='font-size: 12px; color: #94A3B8; font-style: italic; margin-top: 2px;'>Sin sesión programada en el plan para hoy</div>"
 
                 if ultimo_fecha:
-                    ult_txt = f"<div style='font-size: 11.5px; color: #64748B; margin-top: 3px;'>Última sesión: <b>{ultimo_fecha}</b> ({ultimo_km} km @ {ultimo_ritmo} min/km) · <i>{ultimo_titulo}</i></div>"
+                    ult_txt = f"<div style='font-size: 11.5px; color: #64748B; margin-top: 3px;'>Última sesión: <b>{html.escape(str(ultimo_fecha))}</b> ({ultimo_km} km @ {html.escape(str(ultimo_ritmo))} min/km) · <i>{html.escape(str(ultimo_titulo or ''))}</i></div>"
                 else:
                     ult_txt = "<div style='font-size: 11.5px; color: #94A3B8; margin-top: 3px;'>Sin entrenamientos registrados todavía</div>"
 
@@ -2124,17 +2128,16 @@ with tab_plan:
     st.subheader("📋 Planificación del Entrenador vs. Entrenamientos Garmin")
     st.caption("Vinculado en tiempo real con el Google Doc de tu entrenador. Detecta cambios automáticos, etiquetas de series y discrepancias de fechas.")
 
-    doc_url = usuario_activo.get("doc_plan_url")
-    if not doc_url and es_salva:
-        doc_url = plan_entrenador.obtener_doc_url()
+    doc_url = usuario_activo.get("doc_plan_url") or plan_entrenador.obtener_doc_url(usuario_id=usuario_id)
 
     if doc_url:
         col_p1, col_p2 = st.columns([3, 1])
         with col_p1:
             st.info(f"🔗 **Documento activo de {usuario_activo['nombre']}**: [Abrir Google Doc de tu Planificación]({doc_url})")
         with col_p2:
-            if st.button("🔄 Comprobar cambios ahora", use_container_width=True, key="btn_check_plan_now"):
+            if st.button("🔄 Comprobar cambios ahora", use_container_width=True, key=f"btn_check_plan_now_{usuario_id}"):
                 descargar_plan_cached.clear()
+                plan_entrenador.limpiar_cache_planes()
                 st.success("Plan recargado en vivo directamente desde Google Docs.")
                 st.rerun()
     else:
@@ -2175,8 +2178,10 @@ with tab_plan:
         with col_et1:
             st.caption("Actualiza los nombres genéricos de Garmin ('Murcia Carrera', 'Alcantarilla Carrera') con los títulos reales prescritos por el entrenador ('Series 8x1000m', 'Series 5x2000m', 'Long Run 20k', etc.) y añade la prescripción completa en notas.")
         with col_et2:
-            if st.button("🏷️ Etiquetar con el Plan", type="primary", use_container_width=True):
+            if st.button("🏷️ Etiquetar con el Plan", type="primary", use_container_width=True, key=f"btn_etiquetar_plan_{usuario_id}"):
                 num_act = plan_entrenador.aplicar_etiquetas_entrenador(comparativa)
+                if num_act > 0:
+                    database.persistir_base_datos(f"Etiquetado masivo plan usuario {usuario_id}: {num_act} [skip ci]")
                 st.success(f"🎉 ¡Se han etiquetado y actualizado {num_act} entrenamientos con los nombres oficiales del míster!")
                 st.rerun()
 
@@ -2569,116 +2574,6 @@ with tab_volumen:
             st.plotly_chart(fig_anual, use_container_width=True, theme=None)
 
 # ==================== COMPONENTE: HISTORIAL Y FICHA DETALLADA ====================
-def calcular_splits_km(distancia_km: float, tiempo_total_s: float, laps: Optional[List[Dict[str, Any]]] = None) -> List[Dict[str, Any]]:
-    """
-    Calcula los parciales métricos kilómetro a kilómetro (estilo Strava)
-    a partir de la distancia total, tiempo total y los laps registrados.
-    """
-    total_m = float(distancia_km or 0.0) * 1000.0
-    total_s = float(tiempo_total_s or 0.0)
-    if total_m <= 0 or total_s <= 0:
-        return []
-
-    ritmo_medio_seg_km = total_s / (total_m / 1000.0)
-
-    laps = laps or []
-    cum_pts = [(0.0, 0.0, None, None, None)]  # (dist_m, time_s, fc_media, fc_max, cadencia)
-    cur_d = 0.0
-    cur_t = 0.0
-    for l in laps:
-        d = float(l.get("distancia_m") or 0.0)
-        t = float(l.get("tiempo_s") or 0.0)
-        cur_d += d
-        cur_t += t
-        cum_pts.append((cur_d, cur_t, l.get("fc_media"), l.get("fc_max"), l.get("cadencia")))
-
-    # Si no hay laps o cubren menos del 40% del recorrido, repartir linealmente por distancia total
-    if cur_d < total_m * 0.4:
-        cum_pts = [(0.0, 0.0, None, None, None), (total_m, total_s, None, None, None)]
-
-    def time_and_stats_at(target_d):
-        for i in range(1, len(cum_pts)):
-            d0, t0, hr0, hrmax0, cad0 = cum_pts[i - 1]
-            d1, t1, hr1, hrmax1, cad1 = cum_pts[i]
-            if d0 <= target_d <= d1:
-                frac = (target_d - d0) / (d1 - d0) if d1 > d0 else 0
-                t = t0 + frac * (t1 - t0)
-                hr = hr1 if hr1 is not None else hr0
-                hrmax = hrmax1 if hrmax1 is not None else hrmax0
-                cad = cad1 if cad1 is not None else cad0
-                return t, hr, hrmax, cad
-        return cum_pts[-1][1], cum_pts[-1][2], cum_pts[-1][3], cum_pts[-1][4]
-
-    max_dist = max(total_m, cum_pts[-1][0])
-    num_kms = int(max_dist // 1000)
-    resto_m = max_dist % 1000
-
-    def seg_a_fmt(s_val):
-        s_int = int(round(s_val))
-        h = s_int // 3600
-        m = (s_int % 3600) // 60
-        sec = s_int % 60
-        if h > 0:
-            return f"{h}:{m:02d}:{sec:02d}"
-        return f"{m:02d}:{sec:02d}"
-
-    def calc_ritmo_fmt(dist_m, dur_s):
-        if dist_m <= 0 or dur_s <= 0:
-            return "--:--"
-        min_km = (dur_s / 60.0) / (dist_m / 1000.0)
-        m = int(min_km)
-        s = int(round((min_km - m) * 60))
-        if s >= 60:
-            m += 1
-            s = 0
-        return f"{m}:{s:02d}"
-
-    splits = []
-    prev_t = 0.0
-    for k in range(1, num_kms + 1):
-        target_d = k * 1000.0
-        tk, hr, hrmax, cad = time_and_stats_at(target_d)
-        dur = max(1.0, tk - prev_t)
-        prev_t = tk
-        diff_s = dur - ritmo_medio_seg_km
-        splits.append({
-            "split_numero": k,
-            "etiqueta": f"Km {k}",
-            "distancia_m": 1000.0,
-            "tiempo_s": round(dur, 1),
-            "tiempo_formateado": seg_a_fmt(dur),
-            "ritmo_minkm": calc_ritmo_fmt(1000.0, dur),
-            "desviacion_ritmo_s": round(diff_s, 1),
-            "fc_media": int(round(hr)) if hr else None,
-            "fc_max": int(round(hrmax)) if hrmax else None,
-            "cadencia": int(round(cad)) if cad else None
-        })
-
-    if resto_m >= 50:
-        dur = max(1.0, cum_pts[-1][1] - prev_t)
-        pace_s = dur / (resto_m / 1000.0)
-        diff_s = pace_s - ritmo_medio_seg_km
-        splits.append({
-            "split_numero": num_kms + 1,
-            "etiqueta": f"Km {num_kms+1} ({int(round(resto_m))}m)",
-            "distancia_m": round(resto_m, 1),
-            "tiempo_s": round(dur, 1),
-            "tiempo_formateado": seg_a_fmt(dur),
-            "ritmo_minkm": calc_ritmo_fmt(resto_m, dur),
-            "desviacion_ritmo_s": round(diff_s, 1),
-            "fc_media": int(round(cum_pts[-1][2])) if cum_pts[-1][2] else None,
-            "fc_max": int(round(cum_pts[-1][3])) if cum_pts[-1][3] else None,
-            "cadencia": int(round(cum_pts[-1][4])) if cum_pts[-1][4] else None
-        })
-
-    return splits
-
-database.calcular_splits_km = calcular_splits_km
-if not hasattr(database, "obtener_splits_km"):
-    database.obtener_splits_km = lambda *args, **kwargs: []
-if not hasattr(database, "guardar_splits_km"):
-    database.guardar_splits_km = lambda *args, **kwargs: None
-
 def render_historial_sesiones():
     st.subheader("📅 Historial de Días y Desglose de Ritmos")
     st.caption("Consulta día a día tus entrenamientos desde hoy hacia atrás. Compara las vueltas manuales del reloj con los parciales kilómetro a kilómetro de Strava.")
@@ -2691,7 +2586,7 @@ def render_historial_sesiones():
             nom_map = {f"{a['nombre']} ({a['alias']})": a["id"] for a in lista_atlet}
             ids_lista = list(nom_map.values())
             idx_def = ids_lista.index(usuario_id) if usuario_id in ids_lista else 0
-            nom_sel = st.selectbox("🔽 Seleccionar atleta para consultar su historial:", list(nom_map.keys()), index=idx_def)
+            nom_sel = st.selectbox("🔽 Seleccionar atleta para consultar su historial:", list(nom_map.keys()), index=idx_def, key=f"hist_sel_atleta_{usuario_id}")
             target_uid = nom_map[nom_sel]
 
     entrenos_raw = [
@@ -2735,7 +2630,7 @@ def render_historial_sesiones():
 
     col_filtro1, col_filtro2 = st.columns([1, 2.5])
     with col_filtro1:
-        texto_busqueda = st.text_input("🔍 Filtrar sesión (lugar, título o fecha):", "", placeholder="Ej: Alcantarilla, 10k, 2026-11...")
+        texto_busqueda = st.text_input("🔍 Filtrar sesión (lugar, título o fecha):", "", placeholder="Ej: Alcantarilla, 10k, 2026-11...", key=f"hist_buscar_{target_uid}")
 
     with col_filtro2:
         opciones_df = df_entrenos
@@ -2752,7 +2647,7 @@ def render_historial_sesiones():
         ]
 
         if lista_opciones:
-            seleccion_label = st.selectbox("🔽 Seleccionar día o entrenamiento:", lista_opciones, index=0)
+            seleccion_label = st.selectbox("🔽 Seleccionar día o entrenamiento:", lista_opciones, index=0, key=f"hist_sel_dia_{target_uid}")
             sel_id = int(seleccion_label.split(" | ")[0])
         else:
             st.warning("No se encontraron entrenamientos que coincidan con la búsqueda.")
@@ -2761,9 +2656,9 @@ def render_historial_sesiones():
     if not sel_id:
         return
 
-    # Ficha del entrenamiento seleccionado
+    # Ficha del entrenamiento seleccionado (verificando pertenencia estricta al atleta)
     entreno_sel, laps_sel = database.obtener_detalle_entrenamiento(sel_id)
-    if not entreno_sel:
+    if not entreno_sel or (entreno_sel.get("usuario_id") is not None and entreno_sel.get("usuario_id") != target_uid):
         st.warning("No se pudieron cargar los datos de este entrenamiento.")
         return
 
@@ -2893,7 +2788,7 @@ def render_historial_sesiones():
             try:
                 base_act_id = entreno_sel.get("fit_hash").split("_")[-1]
                 from garmin_sync import conectar_garmin, calcular_splits_desde_detalles_garmin, obtener_directorio_tokens
-                uid_split = entreno_sel.get("usuario_id") or usuario_id
+                uid_split = entreno_sel.get("usuario_id") or target_uid
                 tok_dir = obtener_directorio_tokens(usuario_id=uid_split)
                 client_g, _ = conectar_garmin("", "", tokenstore_dir=tok_dir, usuario_id=uid_split)
                 if client_g:
@@ -2909,7 +2804,7 @@ def render_historial_sesiones():
 
         # 3. Fallback algorítmico si no hay splits reales disponibles
         if not splits_km:
-            splits_km = calcular_splits_km(
+            splits_km = database.calcular_splits_km(
                 entreno_sel.get("distancia_km", 0.0),
                 entreno_sel.get("tiempo_total_s", 0.0),
                 laps_sel
@@ -3183,12 +3078,12 @@ with tab_series:
            MIN(s.tiempo_s) as min_seg
     FROM entrenamientos e
     JOIN series_laps s ON s.entrenamiento_id = e.id
-    WHERE s.distancia_m BETWEEN {d_min} AND {d_max} {pace_filter} AND e.usuario_id = ?
+    WHERE s.distancia_m BETWEEN ? AND ? {pace_filter} AND e.usuario_id = ?
     GROUP BY e.id
     HAVING COUNT(s.id) >= 1
     ORDER BY e.fecha DESC
     """
-    sesiones_series_raw = database.ejecutar_consulta_sql(query_sesiones, (usuario_id,))
+    sesiones_series_raw = database.ejecutar_consulta_sql(query_sesiones, (d_min, d_max, usuario_id))
     # Filtrar estrictamente solo sesiones de series reales (respetando la regla del entrenador y descartando carreras/rodajes)
     sesiones_series = [
         s for s in sesiones_series_raw
@@ -3207,7 +3102,8 @@ with tab_series:
             sel_sesion_str = st.selectbox(
                 "🔽 Seleccionar sesión concreta de series:",
                 opciones_sesion,
-                index=0
+                index=0,
+                key=f"series_ses_sel_{usuario_id}_{dist_sel}"
             )
             sesion_id = int(sel_sesion_str.split(" | ")[0])
 
@@ -3216,11 +3112,11 @@ with tab_series:
         query_laps = f"""
         SELECT lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, fc_media, fc_max
         FROM series_laps
-        WHERE entrenamiento_id = {sesion_id} AND distancia_m BETWEEN {d_min} AND {d_max} {pace_filter_laps}
+        WHERE entrenamiento_id = ? AND distancia_m BETWEEN ? AND ? {pace_filter_laps}
         ORDER BY lap_numero ASC
         """
         laps_series_raw = [
-            l for l in database.ejecutar_consulta_sql(query_laps)
+            l for l in database.ejecutar_consulta_sql(query_laps, (sesion_id, d_min, d_max))
             if isinstance(l, dict) and "tiempo_s" in l and l["tiempo_s"] is not None
         ]
 
@@ -3235,11 +3131,13 @@ with tab_series:
             min_t = min(t_seg_lista)
             avg_t = sum(t_seg_lista) / len(t_seg_lista)
             mejor_serie_row = df_laps_s.loc[df_laps_s["tiempo_s"].idxmin()]
+            dist_media_km = float(df_laps_s["distancia_m"].mean() or 0.0) / 1000.0
+            ritmo_avg_dec = (avg_t / dist_media_km / 60.0) if dist_media_km > 0 else 0.0
 
             m1, m2, m3, m4 = st.columns(4)
             m1.metric("Total Series", f"{len(df_laps_s)} repeticiones")
             m2.metric("Mejor Serie", mejor_serie_row["tiempo_formateado"], f"{mejor_serie_row['ritmo_minkm']} min/km")
-            m3.metric("Tiempo Promedio", f"{int(avg_t // 60)}:{int(avg_t % 60):02d}", f"{(avg_t / (df_laps_s['distancia_m'].mean() / 1000) / 60):.2f} min/km")
+            m3.metric("Tiempo Promedio", f"{int(avg_t // 60)}:{int(avg_t % 60):02d}", f"{ritmo_avg_dec:.2f} min/km" if ritmo_avg_dec > 0 else "--")
             fc_media_val = df_laps_s["fc_media"].dropna()
             m4.metric("FC Promedio", f"{int(fc_media_val.mean())} ppm" if not fc_media_val.empty else "Sin datos")
 
@@ -3294,10 +3192,10 @@ with tab_series:
             st.plotly_chart(fig_series, use_container_width=True, theme=None)
 
             # Comprobar si esta misma sesión incluye series adicionales de otra distancia (ej: bloque mixto 8x300m + 1x1000m)
-            query_otras_laps = f"""
+            query_otras_laps = """
             SELECT lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, fc_media
             FROM series_laps
-            WHERE entrenamiento_id = {sesion_id} AND (distancia_m < {d_min} OR distancia_m > {d_max})
+            WHERE entrenamiento_id = ? AND (distancia_m < ? OR distancia_m > ?)
               AND (
                 (distancia_m BETWEEN 160 AND 4500 AND (tiempo_s / (distancia_m / 1000.0)) <= 280)
                 OR (distancia_m BETWEEN 850 AND 1150 AND (tiempo_s / (distancia_m / 1000.0)) <= 260)
@@ -3305,7 +3203,7 @@ with tab_series:
             ORDER BY lap_numero ASC
             """
             otras_series_laps = [
-                l for l in database.ejecutar_consulta_sql(query_otras_laps)
+                l for l in database.ejecutar_consulta_sql(query_otras_laps, (sesion_id, d_min, d_max))
                 if isinstance(l, dict) and "lap_numero" in l
             ]
             if otras_series_laps:
@@ -3772,7 +3670,7 @@ def render_gestion_atletas():
                         database.crear_o_actualizar_usuario(
                             nombre=at["nombre"],
                             alias=at["alias"],
-                            rol="atleta",
+                            rol=at.get("rol") or "atleta",
                             entrenador_id=at.get("entrenador_id") or 2,
                             email=at.get("email") or "",
                             avatar=at.get("avatar") or "🏃",
@@ -3781,6 +3679,7 @@ def render_gestion_atletas():
                             usuario_id=at["id"]
                         )
                         descargar_plan_cached.clear()
+                        plan_entrenador.limpiar_cache_planes()
                         st.success(f"Datos de {at['nombre']} actualizados.")
                         st.rerun()
 
@@ -3874,7 +3773,8 @@ with tab_personal:
         opcion_personal = st.selectbox(
             "🔽 Seleccionar sección:",
             opciones_disp,
-            index=idx_p
+            index=idx_p,
+            key=f"sel_personal_sec_{usuario_id}"
         )
 
     st.divider()
