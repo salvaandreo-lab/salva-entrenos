@@ -21,6 +21,7 @@ def obtener_doc_url(usuario_id: Optional[int] = None) -> Optional[str]:
                 return u["doc_plan_url"]
         except Exception:
             pass
+        return None
 
     if os.path.exists(CONFIG_FILE):
         try:
@@ -47,28 +48,32 @@ class GoogleDocTableParser(HTMLParser):
     """Parsea el HTML exportado de Google Docs para extraer tablas de entrenamiento."""
     def __init__(self):
         super().__init__()
+        self.table_depth = 0
         self.in_cell = False
         self.cell_data = []
         self.rows = []
         self.curr_row = []
 
     def handle_starttag(self, tag, attrs):
-        if tag == 'tr':
+        if tag == 'table':
+            self.table_depth += 1
+        elif tag == 'tr' and self.table_depth == 1:
             self.curr_row = []
-        elif tag in ('td', 'th'):
+        elif tag in ('td', 'th') and self.table_depth == 1:
             self.in_cell = True
             self.cell_data = []
         elif tag in ('p', 'div', 'br', 'li') and self.in_cell:
             self.cell_data.append('\n')
 
     def handle_endtag(self, tag):
-        if tag == 'tr':
+        if tag == 'table':
+            self.table_depth = max(0, self.table_depth - 1)
+        elif tag == 'tr' and self.table_depth == 1:
             if any(self.curr_row):
                 self.rows.append(self.curr_row)
-        elif tag in ('td', 'th'):
+        elif tag in ('td', 'th') and self.table_depth == 1:
             self.in_cell = False
             texto = ''.join(self.cell_data).strip()
-            # Limpiar espacios repetidos en la misma línea pero conservar saltos
             lineas = [re.sub(r'[ \t]+', ' ', l).strip() for l in texto.split('\n')]
             self.curr_row.append('\n'.join(l for l in lineas if l))
         elif tag in ('p', 'div') and self.in_cell:
@@ -162,9 +167,53 @@ def generar_titulo_amigable(texto_plan: str) -> str:
     t_clean = re.sub(r'[\n\r]+', ' ', t)
     return t_clean[:35]
 
-def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: int = 2026) -> List[Dict[str, Any]]:
+def _parsear_anio_opcional(raw_y: Optional[str]) -> Optional[int]:
+    if not raw_y:
+        return None
+    y = int(raw_y)
+    return 2000 + y if y < 100 else y
+
+def _inferir_anio_inicial_semanas(semanas_meta: List[Tuple[int, int, Optional[int]]], anio_forzado: Optional[int] = None) -> int:
+    """Determina el año de la primera semana del documento alineando lunes y cambio de año (Dec -> Jan)."""
+    if anio_forzado is not None:
+        return anio_forzado
+    if semanas_meta and semanas_meta[0][2] is not None:
+        return semanas_meta[0][2]
+    hoy = datetime.now()
+    candidatos = [hoy.year - 2, hoy.year - 1, hoy.year, hoy.year + 1]
+    mejor_anio = hoy.year
+    mejor_score = (-1, -1, -999)
+
+    for y_start in candidatos:
+        y = y_start
+        prev_m = None
+        lunes_ok = 0
+        fechas = []
+        for d_ini, m_ini, y_exp in semanas_meta:
+            if y_exp is not None:
+                y = y_exp
+            elif prev_m is not None and (prev_m - m_ini) >= 6:
+                y += 1
+            prev_m = m_ini
+            try:
+                dt = datetime(y, m_ini, d_ini)
+                fechas.append(dt)
+                if dt.weekday() == 0:
+                    lunes_ok += 1
+            except ValueError:
+                pass
+        cubre_hoy = 1 if (fechas and fechas[0] <= hoy <= fechas[-1] + timedelta(days=7)) else 0
+        cercania = -abs(y_start - hoy.year)
+        score = (lunes_ok, cubre_hoy, cercania)
+        if score > mejor_score:
+            mejor_score = score
+            mejor_anio = y_start
+    return mejor_anio
+
+def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: Optional[int] = None) -> List[Dict[str, Any]]:
     """
     Descarga el documento de Google Docs en tiempo real y parsea los días de entrenamiento.
+    Soporta transiciones de año (ej. 28-12 al 03-01 seguido de 04-01 al 10-01) y formatos dd-mm o dd/mm[-YYYY].
     PRINCIPIO DE INDEPENDENCIA TOTAL: Cada atleta tiene su propio documento. Si un atleta
     no tiene URL asignada, se devuelve lista vacía y NUNCA se recurre al plan de otro atleta.
     """
@@ -175,7 +224,7 @@ def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: int =
     if not doc_id:
         return []
 
-    cache_file = os.path.join(os.path.dirname(__file__), f".cache_plan_{doc_id}.json")
+    cache_file = os.path.join(os.path.dirname(__file__), f".cache_plan_{doc_id}_{anio_defecto or 'auto'}.json")
 
     export_url = f"https://docs.google.com/document/d/{doc_id}/export?format=html"
     req = urllib.request.Request(export_url, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"})
@@ -196,24 +245,46 @@ def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: int =
     parser = GoogleDocTableParser()
     parser.feed(html_content)
 
-    dias_nombre = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
-    plan_dias = []
-
+    pat_semana = re.compile(r'(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?\s*(?:al?|a)\s*(\d{1,2})[-/](\d{1,2})(?:[-/](\d{2,4}))?')
+    filas_validas = []
+    semanas_meta = []
     for fila in parser.rows:
         if len(fila) < 8:
             continue
         col_semana = fila[0].strip()
-
-        # Buscar formato tipo '09-11 al 15-11' o '02-11 a 08-11'
-        match_semana = re.search(r'(\d{1,2})-(\d{1,2})\s*(?:al?|a)\s*(\d{1,2})-(\d{1,2})', col_semana)
+        match_semana = pat_semana.search(col_semana)
         if not match_semana:
             continue
-
         d_ini, m_ini = int(match_semana.group(1)), int(match_semana.group(2))
+        y_exp = _parsear_anio_opcional(match_semana.group(3))
+        filas_validas.append((fila, col_semana, d_ini, m_ini, y_exp))
+        semanas_meta.append((d_ini, m_ini, y_exp))
+
+    anio_actual = _inferir_anio_inicial_semanas(semanas_meta, anio_forzado=anio_defecto)
+    prev_m_ini = None
+    prev_fecha_lunes = None
+
+    dias_nombre = ["Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado", "Domingo"]
+    plan_dias = []
+
+    for fila, col_semana, d_ini, m_ini, y_exp in filas_validas:
+        if y_exp is not None:
+            anio_actual = y_exp
+        elif prev_m_ini is not None and (prev_m_ini - m_ini) >= 6:
+            anio_actual += 1
+        prev_m_ini = m_ini
+
         try:
-            fecha_lunes = datetime(anio_defecto, m_ini, d_ini)
+            fecha_lunes = datetime(anio_actual, m_ini, d_ini)
         except ValueError:
             continue
+        if prev_fecha_lunes is not None and fecha_lunes < prev_fecha_lunes - timedelta(days=200):
+            anio_actual += 1
+            try:
+                fecha_lunes = datetime(anio_actual, m_ini, d_ini)
+            except ValueError:
+                continue
+        prev_fecha_lunes = fecha_lunes
 
         for i, dia_nombre in enumerate(dias_nombre):
             indice_col = i + 1
@@ -305,7 +376,7 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
     preguntas_discrepancias = []
 
     # ==================== PASO 1: EMPAREJAMIENTO EXACTO POR FECHA ====================
-    for p in plan_dias:
+    for idx, p in enumerate(plan_dias):
         f_plan = p["fecha"]
         plan_desc = p["descripcion"]
         es_descanso = p["es_descanso"]
@@ -325,7 +396,7 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
         # Comprobar si hay entreno en la fecha exacta
         if f_plan in mapa_reales and mapa_reales[f_plan]:
             candidatos_dia = mapa_reales[f_plan]
-            e_real = max(candidatos_dia, key=lambda x: x["distancia_km"])
+            e_real = max(candidatos_dia, key=lambda x: float(x.get("distancia_km") or 0.0))
             item["garmin_entreno"] = e_real
 
             # Registrar todos los entrenos de ese día como asignados a su fecha exacta
@@ -355,12 +426,12 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
                 item["estado"] = "📅 Futuro"
             # Si f_plan < hoy_str se evaluará en el Paso 2 si hubo desplazamiento
 
-        items_map[f_plan] = item
+        items_map[idx] = item
 
     # ==================== PASO 2: BUSCAR DESPLAZAMIENTOS SOLO EN ENTRENOS LIBRES ====================
-    for p in plan_dias:
+    for idx, p in enumerate(plan_dias):
         f_plan = p["fecha"]
-        item = items_map[f_plan]
+        item = items_map[idx]
 
         # Solo buscar desplazados si era entreno planificado en el pasado que no tuvo sesión exacta
         if not p["es_descanso"] and item["garmin_entreno"] is None and f_plan < hoy_str:
@@ -402,7 +473,7 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
                     "mensaje": f"El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) no aparece registrado en tu Garmin. ¿Fue día de descanso imprevisto o cambiaste de día?"
                 })
 
-    comparativa = [items_map[p["fecha"]] for p in plan_dias]
+    comparativa = [items_map[idx] for idx in range(len(plan_dias))]
 
     return {
         "comparativa": comparativa,
