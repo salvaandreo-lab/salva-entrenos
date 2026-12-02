@@ -62,12 +62,12 @@ def _sincronizar_garmin_atleta(uid: int, nombre: str) -> int:
         return 0
 
 
-def _sincronizar_coros_atleta(uid: int, nombre: str) -> int:
+def _sincronizar_coros_atleta(uid: int, nombre: str, alias: str = "") -> int:
     """Sincroniza COROS Training Hub para un atleta si posee tokens en DB, disco o secreto."""
     tok_dir_c = os.path.join(BASE_DIR, ".coros_tokens")
     f_user = os.path.join(tok_dir_c, f"coros_tokens_u{uid}.json")
 
-    if uid == 8 and not database.obtener_sesion_plataforma(uid, "coros") and not os.path.isfile(f_user):
+    if alias.lower() == "joseangel" and not database.obtener_sesion_plataforma(uid, "coros") and not os.path.isfile(f_user):
         coros_env = os.environ.get("COROS_TOKENS_JSON")
         if coros_env:
             os.makedirs(tok_dir_c, exist_ok=True)
@@ -80,7 +80,7 @@ def _sincronizar_coros_atleta(uid: int, nombre: str) -> int:
 
     try:
         print(f"⌚ Sincronizando COROS para {nombre} (u{uid})...")
-        res_c = coros_sync.sincronizar_actividades_coros(usuario_id=uid, historial_completo=False)
+        res_c = coros_sync.sincronizar_actividades_coros(usuario_id=uid, historial_completo=False, max_actividades=25)
         print(f"   Resultado COROS ({nombre}): {res_c.get('mensaje')}")
         return res_c.get("nuevos", 0)
     except Exception as e_c:
@@ -115,6 +115,7 @@ def ejecutar_auto_sync():
     if not en_github_actions:
         sync_sporttracks.pull_file("sporttracks.db")
 
+    database.init_db()
     hash_inicial = _hash_archivo(db_path)
     nuevos_totales = 0
     etiquetados_totales = 0
@@ -130,10 +131,11 @@ def ejecutar_auto_sync():
             continue
         ids_procesados.add(uid)
         nombre = u.get("nombre") or f"Atleta {uid}"
+        alias = u.get("alias") or ""
 
         # Sincronizar cada plataforma que tenga sesión activa para este atleta (Garmin, COROS y/o Strava)
         nuevos_totales += _sincronizar_garmin_atleta(uid, nombre)
-        nuevos_totales += _sincronizar_coros_atleta(uid, nombre)
+        nuevos_totales += _sincronizar_coros_atleta(uid, nombre, alias=alias)
         nuevos_totales += _sincronizar_strava_atleta(uid, nombre)
 
     # 3. Reconciliar con el plan de Google Docs de cada atleta que tenga URL configurada
@@ -143,15 +145,18 @@ def ejecutar_auto_sync():
             u_id = u["id"]
             if (u.get("rol") or "").lower() == "entrenador":
                 continue
-            doc_url = plan_entrenador.obtener_doc_url(u_id)
-            if doc_url:
-                dias = plan_entrenador.descargar_plan_entrenador(doc_url)
-                if dias:
-                    res_plan = plan_entrenador.conciliar_plan_con_garmin(dias, usuario_id=u_id)
-                    actualizados = plan_entrenador.aplicar_etiquetas_entrenador(res_plan.get("comparativa", []))
-                    if actualizados > 0:
-                        etiquetados_totales += actualizados
-                        print(f"✅ Plan del míster aplicado para {u.get('nombre', f'atleta {u_id}')}: {actualizados} entreno(s).")
+            try:
+                doc_url = plan_entrenador.obtener_doc_url(u_id)
+                if doc_url:
+                    dias = plan_entrenador.descargar_plan_entrenador(doc_url)
+                    if dias:
+                        res_plan = plan_entrenador.conciliar_plan_con_garmin(dias, usuario_id=u_id)
+                        actualizados = plan_entrenador.aplicar_etiquetas_entrenador(res_plan.get("comparativa", []))
+                        if actualizados > 0:
+                            etiquetados_totales += actualizados
+                            print(f"✅ Plan del míster aplicado para {u.get('nombre', f'atleta {u_id}')}: {actualizados} entreno(s).")
+            except Exception as e_u:
+                print(f"Aviso al conciliar plan del míster para {u.get('nombre', f'atleta {u_id}')}: {e_u}")
     except Exception as e_p:
         print(f"Aviso al conciliar plan del míster en auto-sync: {e_p}")
 
