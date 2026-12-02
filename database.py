@@ -409,8 +409,8 @@ def guardar_entrenamiento(datos_entreno: Dict[str, Any], laps: List[Dict[str, An
             pref = f_hash.split("_")[0] if "_" in f_hash else ""
             if pref in ("garmin", "coros", "strava") and act_base_id and len(act_base_id.strip()) >= 3:
                 cursor.execute(
-                    "SELECT id FROM entrenamientos WHERE usuario_id = ? AND (fit_hash = ? OR fit_hash = ?)",
-                    (usuario_id, f_hash, f"{pref}_{act_base_id}")
+                    "SELECT id FROM entrenamientos WHERE usuario_id = ? AND fit_hash IN (?, ?, ?)",
+                    (usuario_id, f_hash, f"{pref}_{act_base_id}", f"{pref}_connect_{act_base_id}")
                 )
             else:
                 cursor.execute(
