@@ -108,14 +108,18 @@ def refrescar_token_strava(client_id: str, client_secret: str, refresh_token: st
         req = urllib.request.Request(url, data=payload, headers={"User-Agent": "SportTracks-AI"}, method="POST")
         with urllib.request.urlopen(req, timeout=10) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-        
+
+        prev_info = obtener_tokens_strava(usuario_id=usuario_id) or {}
+        athlete_obj = data.get("athlete") or prev_info.get("athlete") or {}
         token_info = {
             "access_token": data.get("access_token"),
-            "refresh_token": data.get("refresh_token"),
+            "refresh_token": data.get("refresh_token") or refresh_token,
             "expires_at": data.get("expires_at"),
             "client_id": client_id,
             "client_secret": client_secret,
-            "athlete": data.get("athlete", {}),
+            "athlete": athlete_obj,
+            "athlete_name": prev_info.get("athlete_name"),
+            "athlete_id": prev_info.get("athlete_id"),
             "usuario_id": usuario_id,
             "saved_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         }
@@ -170,11 +174,29 @@ def parsear_actividad_strava(act: Dict[str, Any], laps: List[Dict[str, Any]] = N
         fecha_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
 
     titulo = act.get("name") or "Carrera Strava"
-    distancia_m = float(act.get("distance", 0.0))
+    distancia_m = float(act.get("distance") or 0.0)
     tiempo_total_s = int(act.get("moving_time") or act.get("elapsed_time") or 0)
     distancia_km = round(distancia_m / 1000.0, 2)
     tiempo_formateado = segundos_a_formato(tiempo_total_s)
     ritmo_medio = calcular_ritmo(distancia_m, tiempo_total_s)
+
+    sport_raw = (act.get("sport_type") or act.get("type") or "Run").lower()
+    strava_sport_map = {
+        "run": "running",
+        "trailrun": "trail_running",
+        "trackrun": "track_running",
+        "virtualrun": "running",
+        "ride": "cycling",
+        "virtualride": "indoor_cycling",
+        "gravelride": "cycling",
+        "mountainbikeride": "cycling",
+        "swim": "swimming",
+        "walk": "walking",
+        "hike": "walking",
+        "weighttraining": "strength_training",
+        "yoga": "yoga"
+    }
+    deporte = strava_sport_map.get(sport_raw, "running" if "run" in sport_raw else sport_raw)
 
     fc_media = act.get("average_heartrate")
     fc_max = act.get("max_heartrate")
@@ -183,7 +205,7 @@ def parsear_actividad_strava(act: Dict[str, Any], laps: List[Dict[str, Any]] = N
     datos_entreno = {
         "fecha": fecha_str,
         "titulo": titulo,
-        "deporte": "running",
+        "deporte": deporte,
         "distancia_km": distancia_km,
         "tiempo_total_s": tiempo_total_s,
         "tiempo_formateado": tiempo_formateado,
@@ -200,7 +222,7 @@ def parsear_actividad_strava(act: Dict[str, Any], laps: List[Dict[str, Any]] = N
     laps_resultado = []
     if laps:
         for idx, lap in enumerate(laps):
-            lap_dist = float(lap.get("distance", 0.0))
+            lap_dist = float(lap.get("distance") or 0.0)
             lap_time = float(lap.get("moving_time") or lap.get("elapsed_time") or 0.0)
             laps_resultado.append({
                 "lap_numero": idx + 1,
@@ -228,7 +250,7 @@ def parsear_actividad_strava(act: Dict[str, Any], laps: List[Dict[str, Any]] = N
 
     return datos_entreno, laps_resultado
 
-def sincronizar_actividades_strava(progreso_callback: Optional[Callable[[int, int, str], None]] = None, max_actividades: int = 50, usuario_id: int = 1) -> Dict[str, Any]:
+def sincronizar_actividades_strava(progreso_callback: Optional[Callable[[int, int, str], None]] = None, max_actividades: int = 50, usuario_id: int = 1, _reintento: bool = False) -> Dict[str, Any]:
     """Descarga e importa actividades desde la API de Strava para un atleta específico."""
     token_info = obtener_tokens_strava(usuario_id=usuario_id)
     if not token_info or not token_info.get("access_token"):
@@ -240,18 +262,29 @@ def sincronizar_actividades_strava(progreso_callback: Optional[Callable[[int, in
         "User-Agent": "SportTracks-AI"
     }
 
-    url_actividades = f"https://www.strava.com/api/v3/athlete/activities?per_page={max_actividades}"
+    actividades = []
+    per_page = min(50, max(1, max_actividades))
+    page = 1
 
     try:
-        req = urllib.request.Request(url_actividades, headers=headers)
-        with urllib.request.urlopen(req, timeout=15) as resp:
-            actividades = json.loads(resp.read().decode("utf-8"))
+        while len(actividades) < max_actividades:
+            url_actividades = f"https://www.strava.com/api/v3/athlete/activities?per_page={per_page}&page={page}"
+            req = urllib.request.Request(url_actividades, headers=headers)
+            with urllib.request.urlopen(req, timeout=15) as resp:
+                lote = json.loads(resp.read().decode("utf-8"))
+            if not lote:
+                break
+            actividades.extend(lote)
+            if len(lote) < per_page:
+                break
+            page += 1
+        actividades = actividades[:max_actividades]
     except urllib.error.HTTPError as e:
-        # Comprobar si el token expiró y tenemos refresh_token
-        if e.code == 401 and token_info.get("refresh_token") and token_info.get("client_id"):
+        # Comprobar si el token expiró y tenemos refresh_token (máximo 1 reintento)
+        if e.code == 401 and not _reintento and token_info.get("refresh_token") and token_info.get("client_id"):
             exito, _, new_info = refrescar_token_strava(token_info["client_id"], token_info["client_secret"], token_info["refresh_token"], usuario_id=usuario_id)
             if exito:
-                return sincronizar_actividades_strava(progreso_callback, max_actividades, usuario_id=usuario_id)
+                return sincronizar_actividades_strava(progreso_callback, max_actividades, usuario_id=usuario_id, _reintento=True)
         return {"status": "error", "mensaje": f"Error de autenticación Strava (HTTP {e.code}).", "nuevos": 0}
     except Exception as e:
         return {"status": "error", "mensaje": f"Error de conexión con Strava: {e}", "nuevos": 0}
@@ -323,8 +356,9 @@ def sincronizar_actividades_strava(progreso_callback: Optional[Callable[[int, in
                 except Exception:
                     pass
 
-    token_info["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    guardar_tokens_strava(token_info, usuario_id=usuario_id)
+    if nuevos > 0:
+        token_info["last_sync"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        guardar_tokens_strava(token_info, usuario_id=usuario_id)
 
     return {
         "status": "ok",
