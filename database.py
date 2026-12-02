@@ -212,6 +212,12 @@ def persistir_base_datos(commit_msg: str = "Actualización de base de datos [ski
         # En lotes automáticos o GitHub Actions se persiste una única vez al finalizar
         return True
     try:
+        conn_chk = get_connection()
+        conn_chk.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        conn_chk.close()
+    except Exception:
+        pass
+    try:
         import sync_sporttracks
         return sync_sporttracks.sync_file("sporttracks.db", commit_msg=commit_msg)
     except Exception as e:
@@ -665,8 +671,8 @@ def obtener_volumen_mensual(usuario_id: Optional[int] = None) -> List[Dict[str, 
     """Calcula kms y sesiones agrupados por mes de un atleta."""
     conn = get_connection()
     cursor = conn.cursor()
-    u_sql = "AND usuario_id = ?" if usuario_id else ""
-    params = (usuario_id,) if usuario_id else ()
+    u_sql = "AND usuario_id = ?" if usuario_id is not None else ""
+    params = (usuario_id,) if usuario_id is not None else ()
     cursor.execute(f"""
         SELECT strftime('%Y-%m', fecha) as mes,
                COUNT(*) as sesiones,
@@ -684,8 +690,8 @@ def obtener_volumen_semanal(usuario_id: Optional[int] = None) -> List[Dict[str, 
     """Calcula kms y sesiones agrupados por semana (ISO week) de un atleta."""
     conn = get_connection()
     cursor = conn.cursor()
-    u_sql = "AND usuario_id = ?" if usuario_id else ""
-    params = (usuario_id,) if usuario_id else ()
+    u_sql = "AND usuario_id = ?" if usuario_id is not None else ""
+    params = (usuario_id,) if usuario_id is not None else ()
     cursor.execute(f"""
         SELECT strftime('%Y-W%W', fecha) as semana,
                COUNT(*) as sesiones,
@@ -696,8 +702,6 @@ def obtener_volumen_semanal(usuario_id: Optional[int] = None) -> List[Dict[str, 
         ORDER BY semana ASC
     """, params)
     rows = [dict(r) for r in cursor.fetchall()]
-    conn.close()
-    return rows
     conn.close()
     return rows
 
@@ -1045,24 +1049,8 @@ def obtener_resumen_equipo(entrenador_id: Optional[int] = None) -> Dict[str, Any
             a["ultimo_tiempo"] = None
             a["ultimo_origen"] = None
 
-        # Plan previsto para hoy (100% independiente para cada atleta según su propio documento)
+        # Inicializar campo plan_hoy (se resuelve tras cerrar la conexión SQLite para no bloquear la BD con HTTP)
         a["plan_hoy"] = None
-        doc_url = a.get("doc_plan_url")
-        if doc_url:
-            try:
-                import plan_entrenador
-                p_dias = plan_entrenador.descargar_plan_entrenador(doc_url)
-                for p in p_dias:
-                    if p.get("fecha") == hoy_str:
-                        a["plan_hoy"] = {
-                            "descripcion": p.get("descripcion", ""),
-                            "titulo": p.get("titulo_sugerido", p.get("descripcion", "")),
-                            "es_descanso": p.get("es_descanso", False),
-                            "es_series": p.get("es_series", False)
-                        }
-                        break
-            except Exception:
-                pass
 
         # Plataformas conectadas
         plataformas = []
@@ -1096,6 +1084,26 @@ def obtener_resumen_equipo(entrenador_id: Optional[int] = None) -> Dict[str, Any
         a["plataformas"] = plataformas
 
     conn.close()
+
+    # Plan previsto para hoy (100% independiente para cada atleta, fuera de la conexión SQLite)
+    for a in atletas:
+        doc_url = a.get("doc_plan_url")
+        if not doc_url:
+            continue
+        try:
+            import plan_entrenador
+            p_dias = plan_entrenador.descargar_plan_entrenador(doc_url)
+            for p in p_dias:
+                if p.get("fecha") == hoy_str:
+                    a["plan_hoy"] = {
+                        "descripcion": p.get("descripcion", ""),
+                        "titulo": p.get("titulo_sugerido", p.get("descripcion", "")),
+                        "es_descanso": p.get("es_descanso", False),
+                        "es_series": p.get("es_series", False)
+                    }
+                    break
+        except Exception:
+            pass
 
     return {
         "total_atletas": len(atletas),
