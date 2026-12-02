@@ -510,6 +510,60 @@ def test_09_oleada1_aislamiento_2027_y_persistencia():
                 pass
 
 
+def test_10_oleada2_ia_sync_y_ui():
+    import consultas_ai
+    import strava_sync
+
+    # 1. Text-to-SQL seguro: bloquea tablas sensibles, multi-statement y fugas entre atletas
+    res_sec = consultas_ai.ejecutar_sql_ia_seguro("SELECT * FROM sesiones_plataformas WHERE usuario_id = 1", usuario_id=1)
+    assert res_sec and "error" in res_sec[0], f"Debe bloquear sesiones_plataformas: {res_sec}"
+
+    res_cross = consultas_ai.ejecutar_sql_ia_seguro("SELECT id FROM entrenamientos WHERE usuario_id = 1", usuario_id=4)
+    assert res_cross and "error" in res_cross[0], f"Debe bloquear lectura de otro atleta: {res_cross}"
+
+    res_multi = consultas_ai.ejecutar_sql_ia_seguro("SELECT id FROM entrenamientos WHERE usuario_id = 1; DROP TABLE entrenamientos", usuario_id=1)
+    assert res_multi and "error" in res_multi[0], f"Debe bloquear multi-statement: {res_multi}"
+
+    res_ok = consultas_ai.ejecutar_sql_ia_seguro("SELECT COUNT(*) as n FROM entrenamientos WHERE usuario_id = 1", usuario_id=1)
+    assert res_ok and "error" not in res_ok[0] and "n" in res_ok[0], f"Consulta válida falló: {res_ok}"
+
+    # 2. Strava: mapeo de deporte y resistencia a None
+    d_ride, l_ride = strava_sync.parsear_actividad_strava(
+        {"id": 123, "name": "Bici", "sport_type": "Ride", "distance": None, "moving_time": 600},
+        laps=[{"distance": None, "moving_time": 600}],
+        usuario_id=1,
+    )
+    assert d_ride["deporte"] == "cycling" and d_ride["distancia_km"] == 0.0 and len(l_ride) == 1
+
+    # 3. Verificación estática de protecciones Oleada 2 en los módulos
+    src_ai = _leer_archivo("consultas_ai.py")
+    assert "x-goog-api-key" in src_ai and "set_authorizer" in src_ai and "mode=ro" in src_ai
+
+    src_strava = _leer_archivo("strava_sync.py")
+    assert "_reintento: bool = False" in src_strava and "page={page}" in src_strava
+
+    src_garmin = _leer_archivo("garmin_sync.py")
+    assert "hashes_existentes" in src_garmin and "if split_dist < 50" in src_garmin
+
+    src_coros = _leer_archivo("coros_sync.py")
+    assert 'res_code != "0000"' in src_coros
+
+    src_auto = _leer_archivo("auto_sync_runner.py")
+    assert 'alias.lower() == "joseangel"' in src_auto and "max_actividades=25" in src_auto
+
+    src_app = _leer_archivo("app.py")
+    for marcador in [
+        'chat_key = f"chat_history_u{usuario_id}"',
+        'faf_open_u{usuario_id}_{idx}',
+        'COROS error:',
+        'Strava error:',
+        '_extraer_fits_de_archivo',
+        'database.set_batch_sync(',
+        'Sin vincular',
+    ]:
+        assert marcador in src_app, f"Falta '{marcador}' en app.py"
+
+
 def main():
     tests = [
         ("01. Sintaxis de todos los módulos", test_01_sintaxis_modulos),
@@ -521,6 +575,7 @@ def main():
         ("07. Auto-Sync multi-atleta, pull previo y cron", test_07_auto_sync_multiatleta_y_cron),
         ("08. COROS gzip, laps type==2 (cm/cs) y 5x1.000m", test_08_coros_gzip_laps_y_series_miles),
         ("09. Oleada 1: aislamiento, 2027 rollover y >1MB", test_09_oleada1_aislamiento_2027_y_persistencia),
+        ("10. Oleada 2: IA read-only, sync seguro y UI aislada", test_10_oleada2_ia_sync_y_ui),
     ]
     for titulo, fn in tests:
         fn()
