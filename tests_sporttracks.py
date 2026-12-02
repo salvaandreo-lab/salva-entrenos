@@ -706,6 +706,56 @@ def test_12_coros_autorenovacion_silenciosa():
     assert "form_coros_renovar_{usuario_id}" in src_app and "tiene_autorenovacion_coros" in src_app
 
 
+def test_13_sync_nube_blob_y_dedup_garmin():
+    import json
+    import database
+    import coros_sync
+
+    # 1. Deduplicación de formato legacy garmin_connect_<id> frente a garmin_u1_<id>
+    fd, tmp_db = tempfile.mkstemp(suffix=".db")
+    os.close(fd)
+    orig_db = database.DB_PATH
+    database.DB_PATH = tmp_db
+    os.environ["AUTO_SYNC_BATCH"] = "1"
+    try:
+        database.init_db()
+        id_orig = database.guardar_entrenamiento({
+            "fecha": "2026-11-17 18:55:19", "titulo": "Rodaje 12 kms", "distancia_km": 12.0,
+            "tiempo_total_s": 3000, "fit_hash": "garmin_connect_99887766"
+        }, [], usuario_id=1)
+        id_dup = database.guardar_entrenamiento({
+            "fecha": "2026-11-17 18:55:19", "titulo": "Alcantarilla Carrera", "distancia_km": 12.0,
+            "tiempo_total_s": 3000, "fit_hash": "garmin_u1_99887766"
+        }, [], usuario_id=1)
+        assert id_orig is not None and id_dup is None, f"REGRESIÓN duplicado garmin_connect_: orig={id_orig}, dup={id_dup}"
+
+        # 2. coros_sync.obtener_tokens_guardados debe priorizar SQLite si es más reciente que el caché en disco
+        uid_t = 98
+        f_tok = os.path.join(coros_sync.COROS_TOKENS_DIR, f"coros_tokens_u{uid_t}.json")
+        os.makedirs(coros_sync.COROS_TOKENS_DIR, exist_ok=True)
+        with open(f_tok, "w", encoding="utf-8") as f:
+            json.dump({"account": "t@c.com", "accessToken": "OLD_DISK", "saved_at": "2026-11-24 12:00:00"}, f)
+        database.guardar_sesion_plataforma(uid_t, "coros", {
+            "account": "t@c.com", "accessToken": "FRESH_DB", "saved_at": "2026-12-02 18:30:00"
+        })
+        tok = coros_sync.obtener_tokens_guardados(usuario_id=uid_t)
+        assert tok and tok["accessToken"] == "FRESH_DB", f"REGRESIÓN disco pisó token fresco de SQLite: {tok}"
+    finally:
+        database.DB_PATH = orig_db
+        os.environ.pop("AUTO_SYNC_BATCH", None)
+        for p in (tmp_db, os.path.join(coros_sync.COROS_TOKENS_DIR, "coros_tokens_u98.json")):
+            if os.path.exists(p):
+                try:
+                    os.remove(p)
+                except OSError:
+                    pass
+
+    src_app = _leer_archivo("app.py")
+    assert "_sincronizar_db_remota_si_hay_cambios" in src_app and "_calcular_git_blob_sha" in src_app
+    src_garmin = _leer_archivo("garmin_sync.py")
+    assert "ids_garmin_existentes" in src_garmin
+
+
 def main():
     tests = [
         ("01. Sintaxis de todos los módulos", test_01_sintaxis_modulos),
@@ -720,6 +770,7 @@ def main():
         ("10. Oleada 2: IA read-only, sync seguro y UI aislada", test_10_oleada2_ia_sync_y_ui),
         ("11. Oleada 3: caché planes, Monitor XSS y sync atómico", test_11_oleada3_cache_monitor_y_sync_atomico),
         ("12. COROS auto-renovación silenciosa ante result=1019", test_12_coros_autorenovacion_silenciosa),
+        ("13. Pull automático Git SHA en app.py y dedup garmin_connect_", test_13_sync_nube_blob_y_dedup_garmin),
     ]
     for titulo, fn in tests:
         fn()
