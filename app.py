@@ -94,7 +94,7 @@ def _sincronizar_db_remota_si_hay_cambios(forzar: bool = False) -> bool:
             and (en_nube or forzar or (prev_remote_sha is not None and remote_sha != prev_remote_sha))
         )
         if debe_descargar:
-            ok = sync_sporttracks.pull_file("sporttracks.db")
+            ok = sync_sporttracks.pull_file("sporttracks.db", local_dest_path=database.DB_PATH)
             estado["last_remote_sha"] = remote_sha
             if ok:
                 try:
@@ -826,7 +826,7 @@ def sincronizar_actividades_todas(max_acts: int = 30, u_id: Optional[int] = None
         if persistir_nube:
             try:
                 import sync_sporttracks
-                sync_sporttracks.sync_file("sporttracks.db", commit_msg=f"Sincronización manual: {total_nuevas} nuevo(s) [skip ci]")
+                sync_sporttracks.sync_file("sporttracks.db", commit_msg=f"Sincronización manual: {total_nuevas} nuevo(s) [skip ci]", local_source_path=database.DB_PATH)
             except Exception:
                 pass
 
@@ -1080,7 +1080,7 @@ def _ejecutar_auto_sync_apertura(uid_activo: int, es_vista_entrenador: bool):
             if total_nuevas_eq > 0:
                 try:
                     import sync_sporttracks
-                    sync_sporttracks.sync_file("sporttracks.db", commit_msg=f"Auto-sync apertura equipo: {total_nuevas_eq} nuevo(s) [skip ci]")
+                    sync_sporttracks.sync_file("sporttracks.db", commit_msg=f"Auto-sync apertura equipo: {total_nuevas_eq} nuevo(s) [skip ci]", local_source_path=database.DB_PATH)
                 except Exception:
                     pass
                 st.toast(f"🔄 {total_nuevas_eq} entreno(s) nuevo(s) sincronizado(s) en el equipo.")
