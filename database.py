@@ -2,10 +2,19 @@ import sqlite3
 import os
 import json
 import shutil
+import threading
 from datetime import date, timedelta, datetime
 from typing import List, Dict, Any, Optional, Tuple
 
 DB_PATH = os.path.join(os.path.dirname(__file__), "sporttracks.db")
+_BATCH_SYNC_LOCAL = threading.local()
+
+def set_batch_sync(activo: bool) -> None:
+    """Activa o desactiva el modo lote de persistencia solo para el hilo actual."""
+    _BATCH_SYNC_LOCAL.activo = bool(activo)
+
+def is_batch_sync() -> bool:
+    return bool(getattr(_BATCH_SYNC_LOCAL, "activo", False))
 
 def get_connection():
     conn = sqlite3.connect(DB_PATH, timeout=30.0)
@@ -199,7 +208,7 @@ def init_db():
 # ==================== FUNCIONES DE GESTIÓN DE USUARIOS / ATLETAS ====================
 def persistir_base_datos(commit_msg: str = "Actualización de base de datos [skip ci]") -> bool:
     """Sincroniza sporttracks.db con el repositorio de GitHub para persistencia permanente en Streamlit Cloud."""
-    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("AUTO_SYNC_BATCH") == "1":
+    if os.environ.get("GITHUB_ACTIONS") == "true" or os.environ.get("AUTO_SYNC_BATCH") == "1" or is_batch_sync():
         # En lotes automáticos o GitHub Actions se persiste una única vez al finalizar
         return True
     try:
@@ -468,15 +477,15 @@ def obtener_resumen_estadisticas(usuario_id: Optional[int] = None) -> Dict[str, 
     conn = get_connection()
     cursor = conn.cursor()
     
-    where_sql = "WHERE usuario_id = ?" if usuario_id else ""
-    params = (usuario_id,) if usuario_id else ()
+    where_sql = "WHERE usuario_id = ?" if usuario_id is not None else ""
+    params = (usuario_id,) if usuario_id is not None else ()
 
     cursor.execute(f"SELECT COUNT(*) as total_entrenos, IFNULL(SUM(distancia_km), 0) as total_km FROM entrenamientos {where_sql}", params)
     row = cursor.fetchone()
     total_entrenos = row["total_entrenos"]
     total_km = round(row["total_km"], 1)
 
-    if usuario_id:
+    if usuario_id is not None:
         cursor.execute("""
             SELECT COUNT(*) as total_series 
             FROM series_laps s
@@ -524,8 +533,8 @@ def obtener_records_personales(usuario_id: Optional[int] = None) -> List[Dict[st
     cursor = conn.cursor()
     records = []
 
-    u_filter_series = "AND e.usuario_id = ?" if usuario_id else ""
-    u_filter_entrenos = "AND usuario_id = ?" if usuario_id else ""
+    u_filter_series = "AND e.usuario_id = ?" if usuario_id is not None else ""
+    u_filter_entrenos = "AND usuario_id = ?" if usuario_id is not None else ""
 
     filtro_deporte_series = """
         AND (e.deporte IN ('running', 'track_running', 'trail_running') OR e.deporte IS NULL)
@@ -541,11 +550,11 @@ def obtener_records_personales(usuario_id: Optional[int] = None) -> List[Dict[st
         AND titulo NOT LIKE '%Caminata%' AND titulo NOT LIKE '%Andar%'
     """
 
-    # 1. Series en pista / intervalos (requiere vueltas múltiples para no tomar rodajes continuos casuales)
+    # 1. Series en pista / intervalos (con tiempo mínimo realista para descartar errores GPS y soporte para tests de 1 vuelta)
     intervalos = [
-        ("400m (Serie)", 380, 430, "s.distancia_m BETWEEN 380 AND 430"),
-        ("1.000m (Serie)", 950, 1050, "s.distancia_m BETWEEN 950 AND 1050"),
-        ("2.000m (Serie)", 1900, 2100, "s.distancia_m BETWEEN 1900 AND 2100"),
+        ("400m (Serie)", 380, 430, "s.distancia_m BETWEEN 380 AND 430 AND s.tiempo_s >= 40"),
+        ("1.000m (Serie)", 950, 1050, "s.distancia_m BETWEEN 950 AND 1050 AND s.tiempo_s >= 140"),
+        ("2.000m (Serie)", 1900, 2100, "s.distancia_m BETWEEN 1900 AND 2100 AND s.tiempo_s >= 300"),
     ]
     for nombre, _, _, condicion in intervalos:
         query = f"""
@@ -553,14 +562,14 @@ def obtener_records_personales(usuario_id: Optional[int] = None) -> List[Dict[st
                    e.fecha, e.titulo, s.fc_media, s.tiempo_s
             FROM series_laps s
             JOIN entrenamientos e ON s.entrenamiento_id = e.id
-            WHERE {condicion} AND s.tiempo_s > 0
+            WHERE {condicion}
               {filtro_deporte_series}
-              AND (SELECT COUNT(*) FROM series_laps sl WHERE sl.entrenamiento_id = e.id) >= 2
+              AND (s.tipo_intervalo IS NULL OR s.tipo_intervalo NOT IN ('calentamiento', 'enfriamiento', 'recuperacion'))
               {u_filter_series}
             ORDER BY s.tiempo_s ASC
             LIMIT 1
         """
-        params = (usuario_id,) if usuario_id else ()
+        params = (usuario_id,) if usuario_id is not None else ()
         cursor.execute(query, params)
         row = cursor.fetchone()
         if row:
@@ -580,7 +589,7 @@ def obtener_records_personales(usuario_id: Optional[int] = None) -> List[Dict[st
             ORDER BY esk.tiempo_s ASC
             LIMIT 1
         """
-        params_split = (usuario_id,) if usuario_id else ()
+        params_split = (usuario_id,) if usuario_id is not None else ()
         cursor.execute(query_split_1k, params_split)
         row_split = cursor.fetchone()
         if row_split:
@@ -604,7 +613,7 @@ def obtener_records_personales(usuario_id: Optional[int] = None) -> List[Dict[st
             ORDER BY tiempo_total_s ASC
             LIMIT 1
         """
-        params = (nombre, d_min, d_max, usuario_id) if usuario_id else (nombre, d_min, d_max)
+        params = (nombre, d_min, d_max, usuario_id) if usuario_id is not None else (nombre, d_min, d_max)
         cursor.execute(query, params)
         row = cursor.fetchone()
         if row:
@@ -623,7 +632,7 @@ def obtener_records_personales(usuario_id: Optional[int] = None) -> List[Dict[st
         ORDER BY distancia_km DESC
         LIMIT 1
     """
-    params_larga = (usuario_id,) if usuario_id else ()
+    params_larga = (usuario_id,) if usuario_id is not None else ()
     cursor.execute(query_larga, params_larga)
     row = cursor.fetchone()
     if row:
@@ -636,8 +645,8 @@ def obtener_volumen_anual(usuario_id: Optional[int] = None) -> List[Dict[str, An
     """Calcula el resumen de kms y sesiones por año de un atleta."""
     conn = get_connection()
     cursor = conn.cursor()
-    u_sql = "AND usuario_id = ?" if usuario_id else ""
-    params = (usuario_id,) if usuario_id else ()
+    u_sql = "AND usuario_id = ?" if usuario_id is not None else ""
+    params = (usuario_id,) if usuario_id is not None else ()
     cursor.execute(f"""
         SELECT strftime('%Y', fecha) as anio,
                COUNT(*) as sesiones,
