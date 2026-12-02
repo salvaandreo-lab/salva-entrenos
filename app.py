@@ -8,6 +8,8 @@ import json
 import html
 import base64
 import tempfile
+import zipfile
+import io
 import time
 import re
 from typing import Tuple, List, Dict, Any, Optional
@@ -27,6 +29,27 @@ for _mod in (database, garmin_sync, coros_sync, strava_sync, consultas_ai, plan_
         importlib.reload(_mod)
     except Exception:
         pass
+
+def _render_card_html(raw_html: str):
+    """Limpia sangrías y líneas vacías para que CommonMark nunca convierta HTML en <pre><code>."""
+    clean_html = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
+    st.markdown(clean_html, unsafe_allow_html=True)
+
+def _extraer_fits_de_archivo(arch) -> List[bytes]:
+    """Devuelve lista de payloads binarios .fit desde un archivo .fit o un .zip."""
+    raw = arch.read()
+    nombre = (getattr(arch, "name", "") or "").lower()
+    if nombre.endswith(".zip") or raw[:4] == b"PK\x03\x04":
+        fits = []
+        try:
+            with zipfile.ZipFile(io.BytesIO(raw)) as zf:
+                for info in zf.infolist():
+                    if not info.is_dir() and info.filename.lower().endswith(".fit") and info.file_size <= 50 * 1024 * 1024:
+                        fits.append(zf.read(info.filename))
+        except Exception:
+            pass
+        return fits
+    return [raw]
 
 st.set_page_config(
     page_title="Ardil Track AI - Tu historial de entrenamientos con IA",
@@ -699,9 +722,9 @@ def sincronizar_actividades_todas(max_acts: int = 30, u_id: Optional[int] = None
                 else:
                     mensajes.append("COROS al día")
             else:
-                mensajes.append(f"COROS: {res_c.get('mensaje')}")
+                mensajes.append(f"COROS error: {res_c.get('mensaje')}")
         except Exception as e:
-            mensajes.append(f"COROS: {e}")
+            mensajes.append(f"COROS error: {e}")
 
     # 3. Strava
     if strava_sync.obtener_tokens_strava(usuario_id=target_u):
@@ -718,9 +741,9 @@ def sincronizar_actividades_todas(max_acts: int = 30, u_id: Optional[int] = None
                 else:
                     mensajes.append("Strava al día")
             else:
-                mensajes.append(f"Strava: {res_s.get('mensaje')}")
+                mensajes.append(f"Strava error: {res_s.get('mensaje')}")
         except Exception as e:
-            mensajes.append(f"Strava: {e}")
+            mensajes.append(f"Strava error: {e}")
 
     if plataformas_activas == 0:
         u_info = database.obtener_usuario_por_id(target_u)
@@ -903,7 +926,7 @@ sync_activo = comprobar_estado_sync(usuario_id)
 if sync_activo:
     pill_device_html = '<div class="notranslate" translate="no" style="background: rgba(16, 185, 129, 0.16); border: 1.5px solid rgba(16, 185, 129, 0.5); color: #10B981; font-weight: 700; padding: 6px 14px; border-radius: 20px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 7px; letter-spacing: 0.3px;"><span style="font-size: 11px;">●</span> Conectado</div>'
 else:
-    pill_device_html = '<div class="notranslate" translate="no" style="background: rgba(239, 68, 68, 0.16); border: 1.5px solid rgba(239, 68, 68, 0.5); color: #EF4444; font-weight: 700; padding: 6px 14px; border-radius: 20px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 7px; letter-spacing: 0.3px;"><span style="font-size: 11px;">●</span> Error</div>'
+    pill_device_html = '<div class="notranslate" translate="no" style="background: rgba(245, 158, 11, 0.16); border: 1.5px solid rgba(245, 158, 11, 0.5); color: #F59E0B; font-weight: 700; padding: 6px 14px; border-radius: 20px; font-size: 12.5px; display: inline-flex; align-items: center; gap: 7px; letter-spacing: 0.3px;"><span style="font-size: 11px;">●</span> Sin vincular</div>'
 
 # Encabezado Ardil Track con icono del caballo sin texto e insignia oficial Team Ardil
 horse_img = b64_horse if b64_horse else b64_bg
@@ -983,8 +1006,8 @@ def _ejecutar_auto_sync_apertura(uid_activo: int, es_vista_entrenador: bool):
         if not pendientes:
             return
         total_nuevas_eq = 0
-        prev_batch = os.environ.get("AUTO_SYNC_BATCH")
-        os.environ["AUTO_SYNC_BATCH"] = "1"
+        prev_batch = database.is_batch_sync()
+        database.set_batch_sync(True)
         try:
             with st.spinner("🔄 Comprobando nuevos entrenamientos del equipo (Garmin / COROS / Strava)..."):
                 for a_uid in pendientes:
@@ -1002,10 +1025,7 @@ def _ejecutar_auto_sync_apertura(uid_activo: int, es_vista_entrenador: bool):
                     pass
                 st.toast(f"🔄 {total_nuevas_eq} entreno(s) nuevo(s) sincronizado(s) en el equipo.")
         finally:
-            if prev_batch is None:
-                os.environ.pop("AUTO_SYNC_BATCH", None)
-            else:
-                os.environ["AUTO_SYNC_BATCH"] = prev_batch
+            database.set_batch_sync(prev_batch)
     else:
         if (ahora - registro.get(uid_activo, 0.0)) < AUTO_SYNC_COOLDOWN_S:
             return
@@ -1746,17 +1766,21 @@ def render_tab_home_atleta():
                 laps_clasificados, resumen_laps = database.clasificar_vueltas_sesion(laps_act) if laps_act else ([], {})
                 es_sesion_series = resumen_laps.get("num_series", 0) > 0
 
-                st.markdown(f"""
+                tit_plan_esc = html.escape(str(titulo_plan)) if titulo_plan else ""
+                tit_act_esc = html.escape(str(act_sel.get('titulo') or 'Entrenamiento'))
+                ubic_act_esc = html.escape(str(act_sel.get('ubicacion') or 'Murcia'))
+
+                _render_card_html(f"""
                 <div class="garmin-card">
                     <div class="garmin-card-header">
                         <div class="garmin-card-title">
                             <span style="font-size: 18px;">🏃</span> CARRERA · {act_sel['fecha'][:10]} {act_sel['fecha'][11:16]}
                         </div>
-                        <span class="garmin-badge-green">{'✅ Plan: ' + titulo_plan if titulo_plan else '🟢 Actividad Garmin'}</span>
+                        <span class="garmin-badge-green">{'✅ Plan: ' + tit_plan_esc if tit_plan_esc else '🟢 Actividad Garmin'}</span>
                     </div>
                     <div style="font-size: 20px; font-weight: 800; color: #181C20; margin-bottom: 12px;">
-                        {titulo_plan if titulo_plan else act_sel['titulo']}
-                        <span style="font-size: 12px; font-weight: 600; color: #64748B; margin-left: 8px;">📍 {act_sel.get('ubicacion') or 'Murcia'}</span>
+                        {tit_plan_esc if tit_plan_esc else tit_act_esc}
+                        <span style="font-size: 12px; font-weight: 600; color: #64748B; margin-left: 8px;">📍 {ubic_act_esc}</span>
                     </div>
                     <div style="display: flex; align-items: baseline; gap: 8px; margin-bottom: 16px;">
                         <span style="font-size: 42px; font-weight: 800; color: #007CC3; line-height: 1;">{act_sel['distancia_km']}</span>
@@ -1777,9 +1801,9 @@ def render_tab_home_atleta():
                         </div>
                     </div>
                 </div>
-                """, unsafe_allow_html=True)
+                """)
         else:
-            st.markdown("""
+            _render_card_html("""
             <div class="garmin-card">
                 <div class="garmin-card-header">
                     <div class="garmin-card-title">
@@ -1793,7 +1817,7 @@ def render_tab_home_atleta():
                     <div style="font-size: 12px;">Sincroniza tus sesiones de Garmin, Coros o Strava desde la pestaña <b>Personal</b>.</div>
                 </div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
 
     with col_focus_right:
         # Tarjeta Plan de Entrenamiento · Esta Semana (Google Docs)
@@ -1823,15 +1847,15 @@ def render_tab_home_atleta():
             dias_esta_sem = comparativa_plan[-7:]
             semana_titulo = "Semana reciente"
 
-        st.markdown(f"""
+        _render_card_html(f"""
         <div class="garmin-card">
             <div class="garmin-card-header">
                 <div class="garmin-card-title">
-                    <span style="font-size: 18px;">📋</span> PLAN DEL ENTRENADOR · ESTA SEMANA <span style="font-size: 12px; color: #64748B; font-weight: normal;">({semana_titulo})</span>
+                    <span style="font-size: 18px;">📋</span> PLAN DEL ENTRENADOR · ESTA SEMANA <span style="font-size: 12px; color: #64748B; font-weight: normal;">({html.escape(str(semana_titulo))})</span>
                 </div>
                 <span class="garmin-badge-blue">Google Doc</span>
             </div>
-        """, unsafe_allow_html=True)
+        """)
 
         if dias_esta_sem:
             for d in dias_esta_sem:
@@ -1843,24 +1867,24 @@ def render_tab_home_atleta():
                 bg_border = "background: #EFF6FF; border: 1.5px solid #3B82F6;" if es_hoy else "background: #F8FAFC; border: 1px solid #E2E8F0;"
                 hoy_badge = ' <span style="background: #0078D4; color: white; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; margin-left: 6px;">HOY</span>' if es_hoy else ""
 
-                st.markdown(f"""
+                _render_card_html(f"""
                 <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; margin-bottom: 8px; {bg_border} border-radius: 8px;">
                     <div>
-                        <div style="font-size: 12px; font-weight: 700; color: #181C20;">{d.get('dia_semana', '')} · <span style="color:#64748B; font-weight:normal;">{d.get('fecha', '')}</span>{hoy_badge}</div>
-                        <div style="font-size: 13px; font-weight: 700; color: #007CC3;">{d.get('titulo_sugerido', '')}</div>
-                        <div style="font-size: 11px; color: #64748B;">{garmin_txt}</div>
+                        <div style="font-size: 12px; font-weight: 700; color: #181C20;">{html.escape(str(d.get('dia_semana', '')))} · <span style="color:#64748B; font-weight:normal;">{html.escape(str(d.get('fecha', '')))}</span>{hoy_badge}</div>
+                        <div style="font-size: 13px; font-weight: 700; color: #007CC3;">{html.escape(str(d.get('titulo_sugerido', '')))}</div>
+                        <div style="font-size: 11px; color: #64748B;">{html.escape(str(garmin_txt))}</div>
                     </div>
-                    <span class="{badge_cls}">{d.get('estado', '')}</span>
+                    <span class="{badge_cls}">{html.escape(str(d.get('estado', '')))}</span>
                 </div>
-                """, unsafe_allow_html=True)
+                """)
         else:
-            st.markdown("""
+            _render_card_html("""
             <div style="padding: 24px 12px; text-align: center; color: #64748B;">
                 <div style="font-size: 28px; margin-bottom: 8px;">📋</div>
                 <div style="font-size: 15px; font-weight: 700; color: #181C20; margin-bottom: 4px;">Sin plan asignado para esta semana</div>
                 <div style="font-size: 12px;">Cada atleta cuenta con su propia planificación personalizada. Puedes configurar tu enlace de Google Docs en la pestaña <b>Plan Entrenador</b>.</div>
             </div>
-            """, unsafe_allow_html=True)
+            """)
 
         st.markdown("</div>", unsafe_allow_html=True)
 
@@ -1914,12 +1938,13 @@ if tab_monitor is not None:
 
 # ==================== PESTAÑA 1: CHAT IA CON MEMORIA ====================
 with tab_chat:
+    chat_key = f"chat_history_u{usuario_id}"
     col_t1, col_t2 = st.columns([4, 1])
     with col_t1:
         st.subheader("🤖 Pregúntale a tu historial de entrenamientos")
     with col_t2:
-        if st.button("🗑️ Limpiar chat", use_container_width=True):
-            st.session_state.chat_history = []
+        if st.button("🗑️ Limpiar chat", key=f"btn_limpiar_chat_{usuario_id}", use_container_width=True):
+            st.session_state[chat_key] = []
             st.rerun()
 
     has_api = bool(consultas_ai.obtener_gemini_api_key())
@@ -1928,12 +1953,12 @@ with tab_chat:
     else:
         st.info("ℹ️ Clave API no detectada: funcionando con el motor de reglas básicas.")
 
-    # Inicializar memoria de chat
-    if "chat_history" not in st.session_state:
-        st.session_state.chat_history = []
+    # Inicializar memoria de chat aislada por atleta
+    if chat_key not in st.session_state:
+        st.session_state[chat_key] = []
 
     # Renderizar historial de mensajes
-    for idx, msg in enumerate(st.session_state.chat_history):
+    for idx, msg in enumerate(st.session_state[chat_key]):
         with st.chat_message(msg["role"]):
             # Detección retroactiva para mensajes antiguos en memoria
             faf = msg.get("frente_a_frente")
@@ -1941,7 +1966,7 @@ with tab_chat:
                 m_lugar = re.search(r"Historial encontrado para '([^']+)'", msg.get("content", ""))
                 if m_lugar:
                     lugar_nombre = m_lugar.group(1).lower()
-                    faf = consultas_ai.obtener_datos_frente_a_frente(lugar_nombre)
+                    faf = consultas_ai.obtener_datos_frente_a_frente(lugar_nombre, usuario_id=usuario_id)
                     if faf and faf.get("total_sesiones", 0) > 0:
                         msg["frente_a_frente"] = faf
                         # Reconstruir la tabla limpia sin sesiones demo antiguas
@@ -1975,7 +2000,7 @@ with tab_chat:
                     st.markdown(f"**⚔️ Comparativa 'Frente a Frente' disponible**")
                     st.caption(f"Enfrenta tus {n_ed} ediciones de {cat_principal} en {lugar} cara a cara.")
                 with col_faf_btn:
-                    faf_key = f"faf_open_{idx}"
+                    faf_key = f"faf_open_u{usuario_id}_{idx}"
                     is_open = st.session_state.get(faf_key, False)
                     btn_text = "🔽 Ocultar Comparativa" if is_open else "⚔️ FRENTE A FRENTE"
                     if st.button(btn_text, key=f"btn_{faf_key}", type="primary", use_container_width=True):
@@ -1992,7 +2017,7 @@ with tab_chat:
                             cats,
                             index=cats.index(cat_principal) if cat_principal in cats else 0,
                             horizontal=True,
-                            key=f"cat_rad_{idx}"
+                            key=f"cat_rad_u{usuario_id}_{idx}"
                         )
                         datos_cat = consultas_ai.generar_datos_categoria(faf["categorias"][cat_sel])
                     else:
@@ -2007,37 +2032,37 @@ with tab_chat:
                     st.markdown("<div style='margin-top: 10px; margin-bottom: 10px;'></div>", unsafe_allow_html=True)
                     k1, k2, k3, k4 = st.columns(4)
                     with k1:
-                        st.markdown(f"""
+                        _render_card_html(f"""
                         <div class="metric-card" style="border-left: 4px solid #F59E0B; text-align: center; padding: 12px;">
                             <div style="font-size: 0.78rem; color: #F59E0B; font-weight: 700;">🥇 MEJOR MARCA (PB)</div>
-                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{pb.get('tiempo_formateado', '-')}</div>
-                            <div style="font-size: 0.78rem; color: #94A3B8;">{pb.get('ritmo_minkm', '-')} min/km · Ed. {pb.get('año', '-')}</div>
+                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{html.escape(str(pb.get('tiempo_formateado', '-')))}</div>
+                            <div style="font-size: 0.78rem; color: #94A3B8;">{html.escape(str(pb.get('ritmo_minkm', '-')))} min/km · Ed. {html.escape(str(pb.get('año', '-')))}</div>
                         </div>
-                        """, unsafe_allow_html=True)
+                        """)
                     with k2:
-                        st.markdown(f"""
+                        _render_card_html(f"""
                         <div class="metric-card" style="border-left: 4px solid #60A5FA; text-align: center; padding: 12px;">
                             <div style="font-size: 0.78rem; color: #60A5FA; font-weight: 700;">🏃 ÚLTIMA EDICIÓN</div>
-                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{ultima.get('tiempo_formateado', '-')}</div>
-                            <div style="font-size: 0.78rem; color: #94A3B8;">{ultima.get('ritmo_minkm', '-')} min/km · Ed. {ultima.get('año', '-')}</div>
+                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{html.escape(str(ultima.get('tiempo_formateado', '-')))}</div>
+                            <div style="font-size: 0.78rem; color: #94A3B8;">{html.escape(str(ultima.get('ritmo_minkm', '-')))} min/km · Ed. {html.escape(str(ultima.get('año', '-')))}</div>
                         </div>
-                        """, unsafe_allow_html=True)
+                        """)
                     with k3:
-                        st.markdown(f"""
+                        _render_card_html(f"""
                         <div class="metric-card" style="border-left: 4px solid #EC4899; text-align: center; padding: 12px;">
                             <div style="font-size: 0.78rem; color: #EC4899; font-weight: 700;">⏱️ DIFERENCIA VS PB</div>
-                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{ultima.get('diferencia_vs_pb', '-')}</div>
-                            <div style="font-size: 0.78rem; color: #94A3B8;">vs récord de {pb.get('año', '-')}</div>
+                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{html.escape(str(ultima.get('diferencia_vs_pb', '-')))}</div>
+                            <div style="font-size: 0.78rem; color: #94A3B8;">vs récord de {html.escape(str(pb.get('año', '-')))}</div>
                         </div>
-                        """, unsafe_allow_html=True)
+                        """)
                     with k4:
-                        st.markdown(f"""
+                        _render_card_html(f"""
                         <div class="metric-card" style="border-left: 4px solid #00D26A; text-align: center; padding: 12px;">
                             <div style="font-size: 0.78rem; color: #00D26A; font-weight: 700;">📊 PROMEDIO CIRCUITO</div>
-                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{promedio.get('tiempo_formateado', '-')}</div>
-                            <div style="font-size: 0.78rem; color: #94A3B8;">Ritmo: {promedio.get('ritmo_minkm', '-')} min/km</div>
+                            <div style="font-size: 1.35rem; font-weight: 700; color: #FFFFFF; margin: 4px 0;">{html.escape(str(promedio.get('tiempo_formateado', '-')))}</div>
+                            <div style="font-size: 0.78rem; color: #94A3B8;">Ritmo: {html.escape(str(promedio.get('ritmo_minkm', '-')))} min/km</div>
                         </div>
-                        """, unsafe_allow_html=True)
+                        """)
 
                     # Gráfico Plotly
                     st.markdown("<div style='height: 8px;'></div>", unsafe_allow_html=True)
@@ -2056,27 +2081,27 @@ with tab_chat:
                     st.markdown(t_md)
 
                     # Análisis Táctico Team Ardil
-                    analisis_texto = faf.get("analisis_coach") or consultas_ai.generar_analisis_tactico_coach(lugar, cat_sel, datos_cat.get("ediciones_cron", []), pb, ultima)
-                    st.markdown(f"""
+                    analisis_texto = faf.get("analisis_coach") or consultas_ai.generar_analisis_tactico_coach(lugar, cat_sel, datos_cat.get("ediciones_cron", []), pb, ultima, usuario_id=usuario_id)
+                    _render_card_html(f"""
                     <div style="background: #0F172A; border: 1px solid #1E3A8A; border-left: 5px solid #0078D4; padding: 14px 18px; border-radius: 8px; margin-top: 15px;">
                         <div style="display: flex; align-items: center; gap: 8px; font-weight: 700; color: #60A5FA; margin-bottom: 6px;">
                             <span>🗣️ Voz del Míster · Análisis Táctico Team Ardil</span>
                         </div>
                         <div style="font-size: 0.92rem; color: #F1F5F9; line-height: 1.55;">
-                            {analisis_texto}
+                            {html.escape(str(analisis_texto))}
                         </div>
                     </div>
-                    """, unsafe_allow_html=True)
+                    """)
 
     # Entrada de texto del usuario
-    pregunta_input = st.chat_input("Escribe tu pregunta al entrenador IA...")
+    pregunta_input = st.chat_input("Escribe tu pregunta al entrenador IA...", key=f"chat_input_u{usuario_id}")
     if pregunta_input:
-        st.session_state.chat_history.append({"role": "user", "content": pregunta_input})
+        st.session_state[chat_key].append({"role": "user", "content": pregunta_input})
         with st.chat_message("user"):
             st.markdown(pregunta_input)
 
         with st.chat_message("assistant"):
-            with st.spinner("El entrenador está consultando tu historial en Garmin..."):
+            with st.spinner("El entrenador está consultando tu historial..."):
                 resp = consultas_ai.responder_consulta_entrenamientos(pregunta_input, usuario_id=usuario_id)
                 if isinstance(resp, dict):
                     msg_content = resp.get("texto", "")
@@ -2090,8 +2115,8 @@ with tab_chat:
         if faf_data:
             assistant_msg["frente_a_frente"] = faf_data
             if "frente a frente" in pregunta_input.lower() or "comparativa" in pregunta_input.lower():
-                st.session_state[f"faf_open_{len(st.session_state.chat_history)}"] = True
-        st.session_state.chat_history.append(assistant_msg)
+                st.session_state[f"faf_open_u{usuario_id}_{len(st.session_state[chat_key])}"] = True
+        st.session_state[chat_key].append(assistant_msg)
         st.rerun()
 
 # ==================== PESTAÑA 2: PLAN DEL ENTRENADOR VS. GARMIN ====================
@@ -2391,24 +2416,31 @@ with tab_volumen:
         df_sem["rango_semana"] = rangos_list
         df_sem["etiqueta_x"] = [f"{r} (S{s.split('-W')[-1]})" for r, s in zip(rangos_list, df_sem["semana"])]
 
-        # Lista de meses disponibles de más reciente a más antiguo
+        # Lista de meses y años disponibles de más reciente a más antiguo
         meses_unicos = list(dict.fromkeys(reversed(df_sem["mes_nombre"].tolist())))
+        anios_unicos = sorted({str(s)[:4] for s in df_sem["semana"] if len(str(s)) >= 4}, reverse=True)
+        if not anios_unicos:
+            anios_unicos = [str(date.today().year)]
+        anio_actual_str = str(date.today().year)
+        opciones_anios = [
+            f"⚡ Todo {a} (Año actual)" if a == anio_actual_str else f"⚡ Todo {a}"
+            for a in anios_unicos
+        ]
 
-        # Desplegable de filtros: 12 semanas por defecto + opciones mensuales (ej. ene-2026, feb-2026)
+        # Desplegable de filtros: 12 semanas por defecto + años dinámicos + opciones mensuales
         col_filtro_v, _ = st.columns([1.2, 2.8])
         with col_filtro_v:
             opciones_periodo = [
                 "⚡ Últimas 12 Semanas (Por defecto)",
                 "⚡ Últimas 4 Semanas (Último mes)",
                 "⚡ Últimas 24 Semanas (Semestre)",
-                "⚡ Todo 2026 (Año actual)",
-                "⚡ Todo 2025"
-            ] + meses_unicos
+            ] + opciones_anios + meses_unicos
 
             periodo_sel = st.selectbox(
                 "🔽 Filtrar período o mes:",
                 opciones_periodo,
-                index=0
+                index=0,
+                key=f"sel_periodo_vol_{usuario_id}"
             )
 
         # Aplicar el filtro seleccionado
@@ -2421,12 +2453,10 @@ with tab_volumen:
         elif periodo_sel == "⚡ Últimas 24 Semanas (Semestre)":
             df_sem_filtrado = df_sem.tail(24)
             subtitulo_graf = "Últimas 24 semanas (medio año de progresión)"
-        elif periodo_sel == "⚡ Todo 2026 (Año actual)":
-            df_sem_filtrado = df_sem[df_sem["semana"].str.startswith("2026")]
-            subtitulo_graf = "Temporada 2026 completa"
-        elif periodo_sel == "⚡ Todo 2025":
-            df_sem_filtrado = df_sem[df_sem["semana"].str.startswith("2025")]
-            subtitulo_graf = "Temporada 2025 completa"
+        elif periodo_sel.startswith("⚡ Todo "):
+            anio_sel = periodo_sel.replace("⚡ Todo ", "").split(" ")[0].strip()
+            df_sem_filtrado = df_sem[df_sem["semana"].str.startswith(anio_sel)]
+            subtitulo_graf = f"Temporada {anio_sel} completa"
         else:
             # Mes específico seleccionado directamente (ej. nov-2026, oct-2026, etc.)
             df_sem_filtrado = df_sem[df_sem["mes_nombre"] == periodo_sel]
@@ -3303,13 +3333,13 @@ with tab_series:
 
         # Si el usuario tiene cuenta de COROS conectada, ofrecer el botón de desglosar laps
         if coros_sync.obtener_tokens_guardados(usuario_id=usuario_id) is not None:
-            st.markdown("""
+            _render_card_html("""
                 <div style="background: #F8FAFC; border: 1px solid #E2E8F0; border-radius: 8px; padding: 12px; margin-top: 10px; margin-bottom: 12px;">
                     <div style="font-weight: 700; color: #1E293B; margin-bottom: 4px;">💡 ¿Tienes series de esta distancia en tu reloj COROS?</div>
                     <div style="font-size: 13px; color: #64748B;">Al sincronizar por primera vez, se importa el resumen general. Pulsa el botón inferior para que el sistema consulte a COROS el desglose detallado de laps y repeticiones de tus sesiones recientes.</div>
                 </div>
-            """, unsafe_allow_html=True)
-            if st.button("🔄 Extraer y Desglosar Laps de COROS", key=f"btn_reprocesar_coros_{dist_sel}", type="primary"):
+            """)
+            if st.button("🔄 Extraer y Desglosar Laps de COROS", key=f"btn_reprocesar_coros_u{usuario_id}_{dist_sel}", type="primary"):
                 with st.spinner("Consultando vueltas y series en COROS..."):
                     res_rep = coros_sync.reprocesar_laps_actividades_existentes(usuario_id=usuario_id, limite=30)
                 if res_rep.get("actualizados", 0) > 0:
@@ -3337,7 +3367,7 @@ with tab_series:
                 st.markdown("---")
                 st.markdown("#### 🏃 O bien, consulta el parcial de 1.000m (Km a Km) de tus carreras:")
                 opc_splits = [f"{s['id']} | {s['fecha'][:10]} · {s['titulo']} ({s['distancia_km']} km)" for s in ses_splits]
-                sel_split_ses = st.selectbox("🔽 Seleccionar sesión para ver parciales de 1.000m:", opc_splits, key="sel_split_1k")
+                sel_split_ses = st.selectbox("🔽 Seleccionar sesión para ver parciales de 1.000m:", opc_splits, key=f"sel_split_1k_u{usuario_id}")
                 if sel_split_ses:
                     s_id = int(sel_split_ses.split(" | ")[0])
                     splits_raw = [
@@ -3448,7 +3478,7 @@ def render_sincronizar_garmin():
 
     # Subida de archivo .FIT manual
     with st.expander("📁 Subir archivo binario `.FIT` suelto"):
-        archivo_fit = st.file_uploader("Seleccionar archivo .fit", type=["fit"])
+        archivo_fit = st.file_uploader("Seleccionar archivo .fit", type=["fit"], key=f"uploader_fit_garmin_{usuario_id}")
         if archivo_fit is not None:
             with tempfile.NamedTemporaryFile(delete=False, suffix=".fit") as tmp:
                 tmp.write(archivo_fit.read())
@@ -3563,27 +3593,28 @@ def render_sincronizar_coros():
         "Arrastra tus archivos de COROS aquí:",
         type=["fit", "zip"],
         accept_multiple_files=True,
-        key="uploader_coros"
+        key=f"uploader_coros_{usuario_id}"
     )
     if archivos_coros:
-        if st.button(f"📥 Procesar {len(archivos_coros)} archivo(s) de COROS", type="primary"):
+        if st.button(f"📥 Procesar {len(archivos_coros)} archivo(s) de COROS", key=f"btn_proc_coros_{usuario_id}", type="primary"):
             p_bar_f = st.progress(0)
             guardados = 0
             for idx_f, arch in enumerate(archivos_coros):
                 p_bar_f.progress((idx_f + 1) / len(archivos_coros))
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".fit") as tmp:
-                    tmp.write(arch.read())
-                    tmp_p = tmp.name
-                try:
-                    datos_e, laps_e = garmin_sync.parsear_archivo_fit(tmp_p)
-                    nid = database.guardar_entrenamiento(datos_e, laps_e, usuario_id=usuario_id)
-                    if nid:
-                        guardados += 1
-                except Exception:
-                    pass
-                finally:
-                    if os.path.exists(tmp_p):
-                        os.remove(tmp_p)
+                for fit_bytes in _extraer_fits_de_archivo(arch):
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".fit") as tmp:
+                        tmp.write(fit_bytes)
+                        tmp_p = tmp.name
+                    try:
+                        datos_e, laps_e = garmin_sync.parsear_archivo_fit(tmp_p)
+                        nid = database.guardar_entrenamiento(datos_e, laps_e, usuario_id=usuario_id)
+                        if nid:
+                            guardados += 1
+                    except Exception:
+                        pass
+                    finally:
+                        if os.path.exists(tmp_p):
+                            os.remove(tmp_p)
             if guardados > 0:
                 database.persistir_base_datos(f"Archivos COROS manuales: {guardados} [skip ci]")
             st.success(f"🎉 Se han importado {guardados} sesiones de COROS con éxito.")
@@ -3635,7 +3666,7 @@ def render_sincronizar_strava():
 
         tab_tok, tab_oauth = st.tabs(["Token Directo (Recomendado)", "OAuth Completo (Client ID / Secret)"])
         with tab_tok:
-            with st.form("form_strava_token"):
+            with st.form(f"form_strava_token_{usuario_id}"):
                 st_tok = st.text_input("Access Token de Strava:", type="password", placeholder="pe. 8a3f890c2e...")
                 st_name = st.text_input("Nombre de atleta / referencia:", value=usuario_activo.get("nombre", "Atleta"))
                 submit_tok = st.form_submit_button("Conectar Token", type="primary")
@@ -3653,7 +3684,7 @@ def render_sincronizar_strava():
                                 st.error(msg)
 
         with tab_oauth:
-            with st.form("form_strava_oauth"):
+            with st.form(f"form_strava_oauth_{usuario_id}"):
                 cid = st.text_input("Client ID:")
                 csec = st.text_input("Client Secret:", type="password")
                 rtok = st.text_input("Refresh Token:", type="password")
@@ -3681,27 +3712,30 @@ def render_sincronizar_strava():
         "Arrastra tus archivos de Strava aquí:",
         type=["fit", "zip"],
         accept_multiple_files=True,
-        key="uploader_strava"
+        key=f"uploader_strava_{usuario_id}"
     )
     if archivos_strava:
-        if st.button(f"📥 Procesar {len(archivos_strava)} archivo(s) de Strava", type="primary"):
+        if st.button(f"📥 Procesar {len(archivos_strava)} archivo(s) de Strava", key=f"btn_proc_strava_{usuario_id}", type="primary"):
             p_bar_s = st.progress(0)
             guardados = 0
             for idx_f, arch in enumerate(archivos_strava):
                 p_bar_s.progress((idx_f + 1) / len(archivos_strava))
-                with tempfile.NamedTemporaryFile(delete=False, suffix=".fit") as tmp:
-                    tmp.write(arch.read())
-                    tmp_p = tmp.name
-                try:
-                    datos_e, laps_e = garmin_sync.parsear_archivo_fit(tmp_p)
-                    nid = database.guardar_entrenamiento(datos_e, laps_e, usuario_id=usuario_id)
-                    if nid:
-                        guardados += 1
-                except Exception:
-                    pass
-                finally:
-                    if os.path.exists(tmp_p):
-                        os.remove(tmp_p)
+                for fit_bytes in _extraer_fits_de_archivo(arch):
+                    with tempfile.NamedTemporaryFile(delete=False, suffix=".fit") as tmp:
+                        tmp.write(fit_bytes)
+                        tmp_p = tmp.name
+                    try:
+                        datos_e, laps_e = garmin_sync.parsear_archivo_fit(tmp_p)
+                        nid = database.guardar_entrenamiento(datos_e, laps_e, usuario_id=usuario_id)
+                        if nid:
+                            guardados += 1
+                    except Exception:
+                        pass
+                    finally:
+                        if os.path.exists(tmp_p):
+                            os.remove(tmp_p)
+            if guardados > 0:
+                database.persistir_base_datos(f"Archivos Strava manuales: {guardados} [skip ci]")
             st.success(f"🎉 Se han importado {guardados} sesiones de Strava con éxito.")
             st.rerun()
 
