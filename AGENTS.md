@@ -69,4 +69,6 @@ Este documento define las reglas estrictas de arquitectura, buenas prácticas y 
 
 ## 8. Auto-Sync Multi-Atleta (21:05 + Apertura App) y Guardián Obligatorio
 * `auto_sync_runner.py` descarga primero `sporttracks.db` con `pull_file`, recorre dinámicamente `database.obtener_usuarios()` para todas las plataformas y concilia planes con una sola subida atómica (`AUTO_SYNC_BATCH=1`). En modo incremental, COROS limita el reprocesamiento a `limite=5` recientes; `app.py` ejecuta `_ejecutar_auto_sync_apertura()` con cooldown de 2h para todos los atletas.
+* **Aislamiento y cambio de año 2027:** `UNIQUE(usuario_id, fit_hash)`, `PRAGMA foreign_keys = ON`, rechazo de alias duplicados, `ejecutar_actualizacion_sql()` para `UPDATE`/`DELETE`, avance automático `Dic → Ene` en `plan_entrenador.py` y `sync_file()` vía Git Trees API (> 1 MB).
+* **IA Read-Only, Sync y UI (Oleada 2):** `ejecutar_sql_ia_seguro()` (`?mode=ro` + `set_authorizer` + `usuario_id`), `x-goog-api-key` en cabecera, `chat_history_u{uid}` + `_extraer_fits_de_archivo` + `set_batch_sync()` thread-local, validación `None`/deportes/401/`result != "0000"` en Garmin/Strava/COROS.
 * **Obligatorio antes de desplegar:** Ejecutar `python tests_sporttracks.py` y verificar que pasen **todas** las pruebas.
