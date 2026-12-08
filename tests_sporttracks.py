@@ -1011,6 +1011,23 @@ def test_14_conciliacion_intercambio_series_rodaje():
         assert dia_r_c["garmin_entreno"] and dia_r_c["garmin_entreno"]["id"] == id_autolap, (
             f"REGRESIÓN intercambio ±3 días con Auto-Lap 1km no asignado: {dia_r_c}"
         )
+
+        # (d) Vista visual del calendario reordena días intercambiados (parcial y completo)
+        cal_a = plan_entrenador.organizar_calendario_semana(comp_a)
+        cal_a_d1 = next(c for c in cal_a if c["fecha"] == d1)
+        cal_a_d2 = next(c for c in cal_a if c["fecha"] == d2)
+        assert cal_a_d1["titulo_sugerido"] == "Rodaje 14 kms" and "Cumplido" in cal_a_d1["estado"], (
+            f"REGRESIÓN calendario parcial día hoy: {cal_a_d1}"
+        )
+        assert cal_a_d2["titulo_sugerido"] == "Series 5x2000 (Rec 400)" and cal_a_d2["garmin_entreno"] is None, (
+            f"REGRESIÓN calendario parcial día mañana: {cal_a_d2}"
+        )
+
+        cal_b = plan_entrenador.organizar_calendario_semana(comp_b)
+        cal_b_d1 = next(c for c in cal_b if c["fecha"] == d_ayer)
+        cal_b_d2 = next(c for c in cal_b if c["fecha"] == d_hoy)
+        assert cal_b_d1["titulo_sugerido"] == "Rodaje 14 kms" and cal_b_d1["garmin_entreno"]["id"] == id_rodaje
+        assert cal_b_d2["titulo_sugerido"] == "Series 5x2000 (Rec 400)" and cal_b_d2["garmin_entreno"]["id"] == id_series
     finally:
         database.DB_PATH = orig_db
         database.set_batch_sync(False)
