@@ -731,6 +731,80 @@ def aplicar_etiquetas_entrenador(comparativa: List[Dict[str, Any]]) -> int:
     conn.close()
     return actualizados
 
+def organizar_calendario_semana(comparativa: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """
+    Reordena visualmente los días intercambiados o adelantados para mostrar en cada fecha del calendario
+    la sesión realmente realizada o pendiente tras el intercambio (sin alterar 'comparativa' ni el etiquetado).
+    """
+    if not comparativa:
+        return []
+    hoy_str = datetime.now().strftime("%Y-%m-%d")
+    orig = [dict(item) for item in comparativa]
+    out = [dict(item) for item in comparativa]
+    by_date = {item.get("fecha"): idx for idx, item in enumerate(orig) if item.get("fecha")}
+
+    moves: Dict[int, int] = {}
+    occupied_dst = set()
+    for idx_src, item in enumerate(orig):
+        g = item.get("garmin_entreno")
+        if not isinstance(g, dict) or not g.get("fecha"):
+            continue
+        f_plan = item.get("fecha")
+        f_real = str(g["fecha"])[:10]
+        if f_real == f_plan or f_real not in by_date:
+            continue
+        idx_dst = by_date[f_real]
+        if idx_dst in occupied_dst:
+            continue
+        dst_item = orig[idx_dst]
+        g_dst = dst_item.get("garmin_entreno")
+        if isinstance(g_dst, dict) and str(g_dst.get("fecha", ""))[:10] == f_real:
+            continue
+        moves[idx_src] = idx_dst
+        occupied_dst.add(idx_dst)
+
+    if not moves:
+        return out
+
+    def _asignar_slot(slot_idx: int, src_item: Dict[str, Any], con_entreno: bool, origen_item: Dict[str, Any]) -> None:
+        base = out[slot_idx]
+        f_slot = base["fecha"]
+        base["plan_descripcion"] = src_item.get("plan_descripcion", "")
+        base["titulo_sugerido"] = src_item.get("titulo_sugerido", "")
+        base["es_series"] = src_item.get("es_series", False)
+        base["es_descanso"] = src_item.get("es_descanso", False)
+        base["diferencia_dias"] = 0
+        base["nota_cambio"] = f"Del {origen_item.get('dia_semana', '')} ({str(origen_item.get('fecha', ''))[5:]})"
+        if con_entreno:
+            base["garmin_entreno"] = src_item.get("garmin_entreno")
+            base["estado"] = "✅ Cumplido (Cambio de día)"
+        else:
+            base["garmin_entreno"] = None
+            if base["es_descanso"]:
+                if f_slot < hoy_str:
+                    base["estado"] = "💤 Descanso respetado"
+                elif f_slot == hoy_str:
+                    base["estado"] = "💤 Descanso hoy"
+                else:
+                    base["estado"] = "📅 Futuro"
+            else:
+                if f_slot == hoy_str:
+                    base["estado"] = "⏳ Programado para hoy"
+                elif f_slot > hoy_str:
+                    base["estado"] = "📅 Futuro"
+                else:
+                    base["estado"] = "❌ No registrado en Garmin"
+
+    reverse_moves = {dst: src for src, dst in moves.items()}
+    for idx_src, idx_dst in moves.items():
+        _asignar_slot(idx_dst, orig[idx_src], True, orig[idx_src])
+
+    for idx_src, idx_dst in moves.items():
+        if idx_src not in reverse_moves and idx_dst not in moves:
+            _asignar_slot(idx_src, orig[idx_dst], False, orig[idx_dst])
+
+    return out
+
 if __name__ == "__main__":
     plan = descargar_plan_entrenador()
     print(f"Total sesiones planificadas: {len(plan)}")
