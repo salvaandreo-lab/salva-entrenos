@@ -1928,16 +1928,18 @@ def render_tab_home_atleta():
                 semana_actual_nombre = p["semana"]
                 break
 
+        calendario_semana = plan_entrenador.organizar_calendario_semana(comparativa_plan)
+
         if semana_actual_nombre:
             fechas_semana_actual = {p["fecha"] for p in plan_dias if p.get("semana") == semana_actual_nombre}
-            dias_esta_sem = [c for c in comparativa_plan if c.get("fecha") in fechas_semana_actual]
+            dias_esta_sem = [c for c in calendario_semana if c.get("fecha") in fechas_semana_actual]
             semana_titulo = semana_actual_nombre.replace('\n', ' ').strip()
         else:
-            dias_esta_sem = [c for c in comparativa_plan if lunes_str <= c.get("fecha", "") <= domingo_str]
+            dias_esta_sem = [c for c in calendario_semana if lunes_str <= c.get("fecha", "") <= domingo_str]
             semana_titulo = f"{lunes_actual.strftime('%d-%m')} al {domingo_actual.strftime('%d-%m')}"
 
-        if not dias_esta_sem and comparativa_plan:
-            dias_esta_sem = comparativa_plan[-7:]
+        if not dias_esta_sem and calendario_semana:
+            dias_esta_sem = calendario_semana[-7:]
             semana_titulo = "Semana reciente"
 
         _render_card_html(f"""
@@ -1959,12 +1961,13 @@ def render_tab_home_atleta():
                 es_hoy = (d.get('fecha') == hoy_str)
                 bg_border = "background: #EFF6FF; border: 1.5px solid #3B82F6;" if es_hoy else "background: #F8FAFC; border: 1px solid #E2E8F0;"
                 hoy_badge = ' <span style="background: #0078D4; color: white; padding: 2px 6px; border-radius: 4px; font-size: 10px; font-weight: 700; margin-left: 6px;">HOY</span>' if es_hoy else ""
+                cambio_badge = f' <span style="background: #E0F2FE; color: #0369A1; padding: 1px 6px; border-radius: 4px; font-size: 10px; font-weight: 600; margin-left: 6px;">🔄 {html.escape(str(d["nota_cambio"]))}</span>' if d.get("nota_cambio") else ""
 
                 _render_card_html(f"""
                 <div style="display: flex; align-items: center; justify-content: space-between; padding: 8px 12px; margin-bottom: 8px; {bg_border} border-radius: 8px;">
                     <div>
                         <div style="font-size: 12px; font-weight: 700; color: #181C20;">{html.escape(str(d.get('dia_semana', '')))} · <span style="color:#64748B; font-weight:normal;">{html.escape(str(d.get('fecha', '')))}</span>{hoy_badge}</div>
-                        <div style="font-size: 13px; font-weight: 700; color: #007CC3;">{html.escape(str(d.get('titulo_sugerido', '')))}</div>
+                        <div style="font-size: 13px; font-weight: 700; color: #007CC3;">{html.escape(str(d.get('titulo_sugerido', '')))}{cambio_badge}</div>
                         <div style="font-size: 11px; color: #64748B;">{html.escape(str(garmin_txt))}</div>
                     </div>
                     <span class="{badge_cls}">{html.escape(str(d.get('estado', '')))}</span>
@@ -2332,8 +2335,9 @@ with tab_plan:
             format_func=formatear_semana_label
         )
 
+        calendario_plan = plan_entrenador.organizar_calendario_semana(comparativa)
         dias_semana_sel = [
-            item for item in comparativa 
+            item for item in calendario_plan
             if any(p["fecha"] == item["fecha"] and p["semana"] == semana_sel for p in plan_dias)
         ]
 
@@ -2348,7 +2352,8 @@ with tab_plan:
                         st.markdown(f"**{item['dia_semana']}**")
                     st.caption(f"📅 {item['fecha']}")
                 with c_plan:
-                    st.markdown(f"**{item['titulo_sugerido']}**")
+                    nota_c = f" · `{item['nota_cambio']}`" if item.get("nota_cambio") else ""
+                    st.markdown(f"**{item['titulo_sugerido']}**{nota_c}")
                     st.caption(item['plan_descripcion'].replace('\n', ' · '))
                 with c_garmin:
                     g = item.get("garmin_entreno")
