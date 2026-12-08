@@ -37,6 +37,20 @@ def _render_card_html(raw_html: str):
     clean_html = "\n".join(line.strip() for line in raw_html.splitlines() if line.strip())
     st.markdown(clean_html, unsafe_allow_html=True)
 
+def _buscar_plan_para_entreno(plan_comparativa: list, entreno_id: int, fecha_str: str) -> Optional[Dict[str, Any]]:
+    """Busca la pauta del plan asignada al entreno real (priorizando ID conciliado frente a fecha exacta)."""
+    if not plan_comparativa:
+        return None
+    for p in plan_comparativa:
+        g = p.get("garmin_entreno")
+        if isinstance(g, dict) and g.get("id") == entreno_id:
+            return p
+    f_dia = str(fecha_str)[:10]
+    for p in plan_comparativa:
+        if p.get("fecha") == f_dia and p.get("garmin_entreno") is None and not p.get("es_series"):
+            return p
+    return None
+
 def _extraer_fits_de_archivo(arch) -> List[bytes]:
     """Devuelve lista de payloads binarios .fit desde un archivo .fit o un .zip."""
     raw = arch.read()
@@ -1135,24 +1149,34 @@ def es_sesion_series_real(entreno_id: int, fecha: str, titulo: str, notas: str =
     """
     f_dia = str(fecha)[:10]
 
-    # 1. Comprobación directa contra el Plan del Entrenador (si coincide la fecha)
+    # 1. Comprobación directa contra el Plan del Entrenador (priorizando el entreno conciliado por ID)
     if plan_comparativa:
+        p_objetivo = None
         for p in plan_comparativa:
-            if p.get("fecha") == f_dia:
-                desc = (p.get("plan_descripcion") or "").lower()
-                tit_sug = (p.get("titulo_sugerido") or "").lower()
-                tiene_patron = bool(
-                    re.search(r'\b\d+\s*x\s*\d+', desc)
-                    or "serie" in desc
-                    or "series" in tit_sug
-                    or "test" in desc
-                    or "test" in tit_sug
-                    or "control" in desc
-                )
-                if p.get("es_series") or tiene_patron:
-                    return True
-                else:
-                    return False
+            g = p.get("garmin_entreno")
+            if isinstance(g, dict) and g.get("id") == entreno_id:
+                p_objetivo = p
+                break
+        if p_objetivo is None:
+            for p in plan_comparativa:
+                if p.get("fecha") == f_dia and ("garmin_entreno" not in p or p.get("garmin_entreno") is None):
+                    p_objetivo = p
+                    break
+        if p_objetivo is not None:
+            desc = (p_objetivo.get("plan_descripcion") or "").lower()
+            tit_sug = (p_objetivo.get("titulo_sugerido") or "").lower()
+            tiene_patron = bool(
+                re.search(r'\b\d+\s*x\s*\d+', desc)
+                or "serie" in desc
+                or "series" in tit_sug
+                or "test" in desc
+                or "test" in tit_sug
+                or "control" in desc
+            )
+            if p_objetivo.get("es_series") or tiene_patron:
+                return True
+            else:
+                return False
 
     texto = f"{titulo or ''} {notas or ''}".lower()
 
@@ -1419,8 +1443,8 @@ def render_tab_home_atleta():
         ult_entreno = ultimo_entreno_raw[0]
         f_ult_full = ult_entreno['fecha']
         f_ult = f_ult_full[:10]
-        p_match = [p for p in comparativa_plan if p.get("fecha") == f_ult]
-        tit_ult = p_match[0]["titulo_sugerido"] if p_match else (ult_entreno.get("titulo") or "Carrera")
+        p_match = _buscar_plan_para_entreno(comparativa_plan, ult_entreno.get("id"), f_ult)
+        tit_ult = p_match["titulo_sugerido"] if p_match else (ult_entreno.get("titulo") or "Carrera")
         km_ult = f"{float(ult_entreno.get('distancia_km') or 0.0):.2f}"
         t_ult = ult_entreno.get("tiempo_formateado") or "--"
         r_ult = ult_entreno.get("ritmo_medio_minkm") or "--"
@@ -1553,8 +1577,8 @@ def render_tab_home_atleta():
         s_clasif, s_resumen = database.clasificar_vueltas_sesion(s_laps) if s_laps else ([], {})
         laps_s_solo = [l for l in s_clasif if str(l.get("tipo_clasificado", "")).startswith("Serie")]
         
-        p_match_s = [p for p in comparativa_plan if p.get("fecha") == ult_sesion_series[0]["fecha"][:10]]
-        tit_series = p_match_s[0]["titulo_sugerido"] if p_match_s else f"Series {len(laps_s_solo)}x{s_resumen.get('distancia_aprox', 1000)}m"
+        p_match_s = _buscar_plan_para_entreno(comparativa_plan, s_id, ult_sesion_series[0]["fecha"])
+        tit_series = p_match_s["titulo_sugerido"] if p_match_s else f"Series {len(laps_s_solo)}x{s_resumen.get('distancia_aprox', 1000)}m"
         f_series = ult_sesion_series[0]["fecha"][:10]
         ub_series = ult_sesion_series[0].get("ubicacion") or "Alcantarilla"
         
@@ -1829,8 +1853,8 @@ def render_tab_home_atleta():
 
             if act_sel:
                 fecha_act = act_sel['fecha'][:10]
-                plan_match = [p for p in comparativa_plan if p.get("fecha") == fecha_act]
-                titulo_plan = plan_match[0]["titulo_sugerido"] if plan_match else ""
+                plan_match = _buscar_plan_para_entreno(comparativa_plan, act_sel.get("id"), fecha_act)
+                titulo_plan = plan_match["titulo_sugerido"] if plan_match else ""
 
                 laps_clasificados, resumen_laps = database.clasificar_vueltas_sesion(laps_act) if laps_act else ([], {})
                 es_sesion_series = resumen_laps.get("num_series", 0) > 0
@@ -1930,7 +1954,7 @@ def render_tab_home_atleta():
             for d in dias_esta_sem:
                 g = d.get("garmin_entreno")
                 badge_cls = "garmin-badge-green" if "Cumplido" in d.get("estado", "") else ("garmin-badge-gray" if d.get("es_descanso") else "garmin-badge-orange")
-                garmin_txt = f"🏃 {g['distancia_km']} km | {g['tiempo_formateado']} | {g['ritmo_medio_minkm']}/km" if g else ("💤 Descanso" if d.get("es_descanso") else "⏳ Pendiente de registrar")
+                garmin_txt = (f"🏃 {g['distancia_km']} km | {g['tiempo_formateado']} | {g['ritmo_medio_minkm']}/km" + (f" · hecho el {g['fecha'][:10]}" if d.get("diferencia_dias", 0) != 0 else "")) if g else ("💤 Descanso" if d.get("es_descanso") else "⏳ Pendiente de registrar")
                 
                 es_hoy = (d.get('fecha') == hoy_str)
                 bg_border = "background: #EFF6FF; border: 1.5px solid #3B82F6;" if es_hoy else "background: #F8FAFC; border: 1px solid #E2E8F0;"
@@ -3159,8 +3183,8 @@ with tab_series:
         with col_s2:
             opciones_sesion = []
             for s in sesiones_series:
-                p_match = [p for p in comparativa_plan if p.get("fecha") == s["fecha"][:10]]
-                tit_amigable = p_match[0]["titulo_sugerido"] if p_match else s["titulo"]
+                p_match = _buscar_plan_para_entreno(comparativa_plan, s.get("id"), s["fecha"])
+                tit_amigable = p_match["titulo_sugerido"] if p_match else s["titulo"]
                 lbl_cnt = f"{s['num_series']} serie" if s['num_series'] == 1 else f"{s['num_series']} series"
                 opciones_sesion.append(f"{s['id']} | {s['fecha'][:10]} · {tit_amigable} ({lbl_cnt})")
 
