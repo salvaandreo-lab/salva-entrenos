@@ -826,21 +826,22 @@ def sincronizar_actividades_todas(max_acts: int = 30, u_id: Optional[int] = None
         plat_nombre = "COROS" if plat_pref.lower() == "coros" else ("Garmin" if plat_pref.lower() == "garmin" else "Strava")
         return 0, 0, f"Sin sesión activa de {plat_nombre} para {nom}. Conecta tu cuenta en la pestaña '👤 Personal' -> 'Sincronizar {plat_nombre}' para activar la sincronización automática."
 
-    if total_nuevas > 0:
+    etiquetados = 0
+    if total_nuevas > 0 or persistir_nube:
         try:
             import plan_entrenador
             doc_u = plan_entrenador.obtener_doc_url(target_u)
             if doc_u:
-                dias_u = plan_entrenador.descargar_plan_entrenador(doc_u)
+                dias_u = plan_entrenador.descargar_plan_entrenador(doc_u, forzar_refresco=bool(persistir_nube))
                 if dias_u:
                     res_p = plan_entrenador.conciliar_plan_con_garmin(dias_u, usuario_id=target_u)
-                    plan_entrenador.aplicar_etiquetas_entrenador(res_p.get("comparativa", []))
+                    etiquetados = plan_entrenador.aplicar_etiquetas_entrenador(res_p.get("comparativa", []))
         except Exception:
             pass
-        if persistir_nube:
+        if persistir_nube and (total_nuevas > 0 or etiquetados > 0):
             try:
                 import sync_sporttracks
-                sync_sporttracks.sync_file("sporttracks.db", commit_msg=f"Sincronización manual: {total_nuevas} nuevo(s) [skip ci]", local_source_path=database.DB_PATH)
+                sync_sporttracks.sync_file("sporttracks.db", commit_msg=f"Sincronización manual: {total_nuevas} nuevo(s), {etiquetados} etiquetado(s) [skip ci]", local_source_path=database.DB_PATH)
             except Exception:
                 pass
 
