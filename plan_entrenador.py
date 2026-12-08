@@ -349,12 +349,61 @@ def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: Optio
 
     return plan_dias
 
+def _es_plan_series_estructuradas(p: Dict[str, Any]) -> bool:
+    """Devuelve True si el día del plan prescribe series/test estructurados (excluyendo progresivos 4x100m)."""
+    desc = f"{p.get('descripcion') or ''} {p.get('titulo_sugerido') or ''}".lower()
+    if "test" in desc or "control" in desc:
+        return True
+    for m in re.finditer(r'(\d+)\s*x\s*(\d+(?:\.\d{3})*)(?:k|km|m)?', desc):
+        reps = int(m.group(1))
+        dist_raw = int(m.group(2).replace(".", ""))
+        if reps >= 2 and dist_raw >= 150:
+            return True
+    return False
+
+def _clasificar_estructura_real(e: Dict[str, Any], laps: List[Dict[str, Any]]) -> Optional[str]:
+    """
+    Clasifica un entrenamiento real según sus laps:
+    - 'series': tiene >= 2 series activas y >= 1 recuperación.
+    - 'continuo': sesión continua de 1 única vuelta (> 5 km) sin desglose de series.
+    - None: estructura ambigua o sin tabla de laps disponible.
+    """
+    if not laps:
+        return None
+    dist_km = float(e.get("distancia_km") or 0.0)
+    if len(laps) == 1 and dist_km > 5.0:
+        return "continuo"
+    if len(laps) >= 3:
+        try:
+            _, res = database.clasificar_vueltas_sesion(laps)
+            if res.get("num_series", 0) >= 2 and res.get("num_recuperaciones", 0) >= 1:
+                return "series"
+        except Exception:
+            pass
+    return None
+
+def _hay_desajuste_estructural(p: Dict[str, Any], e: Dict[str, Any], laps: List[Dict[str, Any]]) -> bool:
+    """Indica si el entreno real contradice claramente el tipo de sesión del plan (p.ej. rodaje 1 lap vs 5x2000)."""
+    if p.get("es_descanso") or p.get("es_carrera"):
+        return False
+    est_real = _clasificar_estructura_real(e, laps)
+    if est_real is None:
+        return False
+    es_plan_series = _es_plan_series_estructuradas(p)
+    if es_plan_series and est_real == "continuo":
+        return True
+    if not es_plan_series and est_real == "series":
+        desc_l = (p.get("descripcion") or "").lower()
+        if "progresivo" not in desc_l and "long run" not in desc_l:
+            return True
+    return False
+
 def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int = 1) -> Dict[str, Any]:
     """
     Compara el plan del entrenador contra los entrenamientos reales en la base de datos de Garmin para un atleta específico.
     Detecta:
     - Entrenamientos cumplidos en el mismo día.
-    - Entrenamientos desplazados de día (ej: tocaba el día 12 pero se hizo el día 13).
+    - Entrenamientos intercambiados o desplazados de día (ej: hacer hoy el rodaje de mañana y mañana las series de hoy).
     - Entrenamientos pendientes o futuros.
     - Preguntas de confirmación para el usuario.
     """
@@ -379,6 +428,20 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
         ORDER BY fecha ASC
     """, (usuario_id, fecha_min_ext, fecha_max_ext))
     entrenos_reales = [dict(r) for r in cursor.fetchall()]
+
+    laps_por_entreno: Dict[int, List[Dict[str, Any]]] = {}
+    try:
+        ids_list = [e["id"] for e in entrenos_reales]
+        if ids_list:
+            placeholders = ",".join("?" * len(ids_list))
+            cursor.execute(
+                f"SELECT entrenamiento_id, lap_numero, distancia_m, tiempo_s, ritmo_minkm FROM series_laps WHERE entrenamiento_id IN ({placeholders}) ORDER BY lap_numero ASC",
+                tuple(ids_list)
+            )
+            for r in cursor.fetchall():
+                laps_por_entreno.setdefault(r["entrenamiento_id"], []).append(dict(r))
+    except Exception:
+        laps_por_entreno = {}
     conn.close()
 
     # Mapear entrenos por fecha (YYYY-MM-DD)
@@ -389,12 +452,14 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
             mapa_reales[f_dia] = []
         mapa_reales[f_dia].append(e)
 
+    plan_por_fecha = {p["fecha"]: p for p in plan_dias if p.get("fecha")}
     hoy_str = datetime.now().strftime("%Y-%m-%d")
     ids_reales_asignados = set()
     items_map = {}
     preguntas_discrepancias = []
+    posibles_diferidos = set()
 
-    # ==================== PASO 1: EMPAREJAMIENTO EXACTO POR FECHA ====================
+    # ==================== PASO 1: EMPAREJAMIENTO EXACTO POR FECHA (CON DETECCIÓN DE INTERCAMBIOS) ====================
     for idx, p in enumerate(plan_dias):
         f_plan = p["fecha"]
         plan_desc = p["descripcion"]
@@ -416,22 +481,48 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
         if f_plan in mapa_reales and mapa_reales[f_plan]:
             candidatos_dia = mapa_reales[f_plan]
             e_real = max(candidatos_dia, key=lambda x: float(x.get("distancia_km") or 0.0))
-            item["garmin_entreno"] = e_real
+            laps_real = laps_por_entreno.get(e_real["id"], [])
 
-            # Registrar todos los entrenos de ese día como asignados a su fecha exacta
-            for cand in candidatos_dia:
-                ids_reales_asignados.add(cand["id"])
+            diferir_por_intercambio = False
+            if not es_descanso and _hay_desajuste_estructural(p, e_real, laps_real):
+                f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
+                for offset in (1, -1, 2, -2):
+                    f_adj = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+                    p_adj = plan_por_fecha.get(f_adj)
+                    if not p_adj or p_adj.get("es_descanso"):
+                        continue
+                    if _hay_desajuste_estructural(p_adj, e_real, laps_real):
+                        continue
+                    cands_adj = mapa_reales.get(f_adj, [])
+                    if not cands_adj:
+                        diferir_por_intercambio = True
+                        break
+                    e_adj = max(cands_adj, key=lambda x: float(x.get("distancia_km") or 0.0))
+                    if _hay_desajuste_estructural(p_adj, e_adj, laps_por_entreno.get(e_adj["id"], [])):
+                        diferir_por_intercambio = True
+                        break
 
-            if es_descanso:
-                item["estado"] = "⚠️ Entreno en día de descanso"
-                preguntas_discrepancias.append({
-                    "tipo": "descanso_con_entreno",
-                    "plan_fecha": f_plan,
-                    "entreno_id": e_real["id"],
-                    "mensaje": f"El {p['dia_semana']} {f_plan} estaba planificado como Descanso, pero registraste un entreno de {e_real['distancia_km']} km en Garmin (*{e_real['titulo']}*)."
-                })
+            if diferir_por_intercambio:
+                posibles_diferidos.add(idx)
+                if f_plan == hoy_str:
+                    item["estado"] = "⏳ Programado para hoy"
+                elif f_plan > hoy_str:
+                    item["estado"] = "📅 Futuro"
             else:
-                item["estado"] = "✅ Cumplido (Mismo día)"
+                item["garmin_entreno"] = e_real
+                for cand in candidatos_dia:
+                    ids_reales_asignados.add(cand["id"])
+
+                if es_descanso:
+                    item["estado"] = "⚠️ Entreno en día de descanso"
+                    preguntas_discrepancias.append({
+                        "tipo": "descanso_con_entreno",
+                        "plan_fecha": f_plan,
+                        "entreno_id": e_real["id"],
+                        "mensaje": f"El {p['dia_semana']} {f_plan} estaba planificado como Descanso, pero registraste un entreno de {e_real['distancia_km']} km en Garmin (*{e_real['titulo']}*)."
+                    })
+                else:
+                    item["estado"] = "✅ Cumplido (Mismo día)"
 
         elif es_descanso:
             if f_plan <= hoy_str:
@@ -443,54 +534,92 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
                 item["estado"] = "⏳ Programado para hoy"
             elif f_plan > hoy_str:
                 item["estado"] = "📅 Futuro"
-            # Si f_plan < hoy_str se evaluará en el Paso 2 si hubo desplazamiento
 
         items_map[idx] = item
 
-    # ==================== PASO 2: BUSCAR DESPLAZAMIENTOS SOLO EN ENTRENOS LIBRES ====================
+    # ==================== PASO 2: BUSCAR DESPLAZAMIENTOS E INTERCAMBIOS EN ENTRENOS LIBRES ====================
+    # Paso 2A: Primero emparejar desplazamientos estructuralmente compatibles (incluye días futuros hechos por adelantado <= hoy)
     for idx, p in enumerate(plan_dias):
         f_plan = p["fecha"]
         item = items_map[idx]
+        if p["es_descanso"] or item["garmin_entreno"] is not None:
+            continue
 
-        # Solo buscar desplazados si era entreno planificado en el pasado que no tuvo sesión exacta
-        if not p["es_descanso"] and item["garmin_entreno"] is None and f_plan < hoy_str:
-            f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
-            desplazado_encontrado = None
+        f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
+        offsets_buscar = (-1, -2) if f_plan > hoy_str else (1, -1, 2, -2)
+        desplazado_encontrado = None
 
-            for offset in [1, -1, 2, -2]:
-                f_cand = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
-                if f_cand in mapa_reales:
-                    for cand in mapa_reales[f_cand]:
-                        # CRÍTICO: Nunca robar un entreno que ya corresponde a su propio día exacto
-                        if cand["id"] not in ids_reales_asignados:
+        for offset in offsets_buscar:
+            f_cand = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+            if f_plan >= hoy_str and f_cand > hoy_str:
+                continue
+            if f_cand in mapa_reales:
+                for cand in mapa_reales[f_cand]:
+                    if cand["id"] not in ids_reales_asignados:
+                        laps_c = laps_por_entreno.get(cand["id"], [])
+                        if not _hay_desajuste_estructural(p, cand, laps_c):
                             desplazado_encontrado = (cand, offset, f_cand)
                             break
-                if desplazado_encontrado:
-                    break
-
             if desplazado_encontrado:
-                e_mov, offset, f_mov = desplazado_encontrado
-                item["garmin_entreno"] = e_mov
-                item["diferencia_dias"] = offset
-                item["estado"] = f"🔄 Movido ({'+' if offset > 0 else ''}{offset} días)"
-                ids_reales_asignados.add(e_mov["id"])
+                break
 
-                preguntas_discrepancias.append({
-                    "tipo": "entreno_movido",
-                    "plan_fecha": f_plan,
-                    "real_fecha": f_mov,
-                    "entreno_id": e_mov["id"],
-                    "plan_desc": p["titulo_sugerido"],
-                    "mensaje": f"¿El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) lo realizaste el día {f_mov}? En tu Garmin aparece ese día una sesión de {e_mov['distancia_km']} km (*{e_mov['titulo']}*)."
-                })
-            else:
-                item["estado"] = "❌ No registrado en Garmin"
-                preguntas_discrepancias.append({
-                    "tipo": "no_realizado",
-                    "plan_fecha": f_plan,
-                    "plan_desc": p["titulo_sugerido"],
-                    "mensaje": f"El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) no aparece registrado en tu Garmin. ¿Fue día de descanso imprevisto o cambiaste de día?"
-                })
+        if desplazado_encontrado:
+            e_mov, offset, f_mov = desplazado_encontrado
+            item["garmin_entreno"] = e_mov
+            item["diferencia_dias"] = offset
+            item["estado"] = f"🔄 Movido ({'+' if offset > 0 else ''}{offset} días)"
+            ids_reales_asignados.add(e_mov["id"])
+
+            preguntas_discrepancias.append({
+                "tipo": "entreno_movido",
+                "plan_fecha": f_plan,
+                "real_fecha": f_mov,
+                "entreno_id": e_mov["id"],
+                "plan_desc": p["titulo_sugerido"],
+                "mensaje": f"¿El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) lo realizaste el día {f_mov}? En tu Garmin aparece ese día una sesión de {e_mov['distancia_km']} km (*{e_mov['titulo']}*)."
+            })
+
+    # Paso 2B: Fallback para días pasados aún sin asignar (solo si queda entreno huérfano sin mejor destino)
+    for idx, p in enumerate(plan_dias):
+        f_plan = p["fecha"]
+        item = items_map[idx]
+        if p["es_descanso"] or item["garmin_entreno"] is not None or f_plan >= hoy_str:
+            continue
+
+        f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
+        desplazado_encontrado = None
+        for offset in (1, -1, 2, -2):
+            f_cand = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+            if f_cand in mapa_reales:
+                for cand in mapa_reales[f_cand]:
+                    if cand["id"] not in ids_reales_asignados:
+                        desplazado_encontrado = (cand, offset, f_cand)
+                        break
+            if desplazado_encontrado:
+                break
+
+        if desplazado_encontrado:
+            e_mov, offset, f_mov = desplazado_encontrado
+            item["garmin_entreno"] = e_mov
+            item["diferencia_dias"] = offset
+            item["estado"] = f"🔄 Movido ({'+' if offset > 0 else ''}{offset} días)"
+            ids_reales_asignados.add(e_mov["id"])
+            preguntas_discrepancias.append({
+                "tipo": "entreno_movido",
+                "plan_fecha": f_plan,
+                "real_fecha": f_mov,
+                "entreno_id": e_mov["id"],
+                "plan_desc": p["titulo_sugerido"],
+                "mensaje": f"¿El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) lo realizaste el día {f_mov}? En tu Garmin aparece ese día una sesión de {e_mov['distancia_km']} km (*{e_mov['titulo']}*)."
+            })
+        else:
+            item["estado"] = "❌ No registrado en Garmin"
+            preguntas_discrepancias.append({
+                "tipo": "no_realizado",
+                "plan_fecha": f_plan,
+                "plan_desc": p["titulo_sugerido"],
+                "mensaje": f"El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) no aparece registrado en tu Garmin. ¿Fue día de descanso imprevisto o cambiaste de día?"
+            })
 
     comparativa = [items_map[idx] for idx in range(len(plan_dias))]
 
