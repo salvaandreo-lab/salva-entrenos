@@ -950,6 +950,67 @@ def test_14_conciliacion_intercambio_series_rodaje():
         assert match_id and match_id["titulo_sugerido"] == "Rodaje 14 kms", (
             f"REGRESIÓN: _buscar_plan_para_entreno priorizó fecha sobre garmin_entreno.id: {match_id}"
         )
+
+        # (c) Blindaje extra: Auto-Lap 1km (COROS) / Auto-Lap 5km (Garmin), unidades '6x2k'/'3x6'' e intercambio ±3 días
+        assert plan_entrenador._es_plan_series_estructuradas({"descripcion": "6x2k rec 400", "titulo_sugerido": "Series 6x2000"})
+        assert plan_entrenador._es_plan_series_estructuradas({"descripcion": "3x6' rec 2'", "titulo_sugerido": "Series 3x6"})
+        assert not plan_entrenador._es_plan_series_estructuradas({"descripcion": "14kms + 4x100m", "titulo_sugerido": "Rodaje 14 kms"})
+
+        d_p0 = d_hoy
+        d_p3 = (datetime.now() + timedelta(days=3)).strftime("%Y-%m-%d")
+        conn = database.get_connection()
+        conn.execute(
+            "INSERT OR IGNORE INTO usuarios (id, nombre, alias, rol) VALUES (?, ?, ?, ?)",
+            (96, "Atleta AutoLap", "atleta_autolap_96", "atleta"),
+        )
+        cur_al = conn.execute(
+            """
+            INSERT INTO entrenamientos
+                (usuario_id, fecha, titulo, deporte, distancia_km, tiempo_total_s, tiempo_formateado, ritmo_medio_minkm, fit_hash)
+            VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
+            """,
+            (96, f"{d_p0} 08:30:00", "Rodaje", 8.36, 2760, "46:00", "5:30", "autolap_1km_test"),
+        )
+        id_autolap = cur_al.lastrowid
+        for idx_l, d_m in enumerate([1000.0] * 8 + [362.0], start=1):
+            t_s = 330.0 if d_m == 1000.0 else 120.0
+            conn.execute(
+                """
+                INSERT INTO series_laps
+                    (entrenamiento_id, lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, tipo_intervalo)
+                VALUES (?, ?, ?, ?, '05:30', '5:30', 'serie')
+                """,
+                (id_autolap, idx_l, d_m, t_s),
+            )
+        conn.commit()
+        conn.close()
+
+        plan_autolap = [
+            {
+                "fecha": d_p0,
+                "dia_semana": "Martes",
+                "descripcion": "6x2k\nrec 400",
+                "titulo_sugerido": "Series 6x2k",
+                "es_descanso": False,
+                "es_series": True,
+            },
+            {
+                "fecha": d_p3,
+                "dia_semana": "Viernes",
+                "descripcion": "8kms\n@z1",
+                "titulo_sugerido": "Rodaje 8 kms",
+                "es_descanso": False,
+                "es_series": False,
+            },
+        ]
+        res_c = plan_entrenador.conciliar_plan_con_garmin(plan_autolap, usuario_id=96)
+        comp_c = res_c["comparativa"]
+        dia_s_c = next(c for c in comp_c if c["fecha"] == d_p0)
+        dia_r_c = next(c for c in comp_c if c["fecha"] == d_p3)
+        assert dia_s_c["garmin_entreno"] is None, f"REGRESIÓN Auto-Lap 1km marcó cumplidas Series 6x2k: {dia_s_c}"
+        assert dia_r_c["garmin_entreno"] and dia_r_c["garmin_entreno"]["id"] == id_autolap, (
+            f"REGRESIÓN intercambio ±3 días con Auto-Lap 1km no asignado: {dia_r_c}"
+        )
     finally:
         database.DB_PATH = orig_db
         database.set_batch_sync(False)
