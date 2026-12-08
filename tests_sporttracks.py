@@ -776,6 +776,190 @@ def test_13_sync_nube_blob_y_dedup_garmin():
     assert 'SELECT COUNT(*) FROM usuarios' in src_sync and "local_source_path" in src_sync and "local_dest_path" in src_sync
 
 
+def test_14_conciliacion_intercambio_series_rodaje():
+    """
+    Evita falsos positivos al intercambiar días (ej. hacer el rodaje de mañana en el día de series):
+    (a) Si hoy tocaba 'Series 5x2000 (Rec 400)' pero se hizo un rodaje continuo (1 lap 16.3 km),
+        NO debe marcarse cumplido el día de series ni etiquetar el rodaje como Series 5x2000;
+        el plan de mañana ('Rodaje 14 kms') debe reclamar ese entreno adelantado (-1 día) y
+        es_sesion_series_real debe devolver False.
+    (b) Al completar al día siguiente las 5x2000, el intercambio completo concilia ambos días
+        correctamente y _buscar_plan_para_entreno empareja por garmin_entreno.id antes que por fecha.
+    """
+    import database
+    import plan_entrenador
+    from typing import Any, Dict, Optional
+
+    orig_db = database.DB_PATH
+    tmp_db = os.path.join(tempfile.gettempdir(), "sporttracks_test_swap_plan.db")
+    if os.path.exists(tmp_db):
+        os.remove(tmp_db)
+
+    try:
+        database.DB_PATH = tmp_db
+        database.set_batch_sync(True)
+        database.init_db()
+        uid_t = 97
+        conn = database.get_connection()
+        conn.execute(
+            "INSERT OR IGNORE INTO usuarios (id, nombre, alias, rol) VALUES (?, ?, ?, ?)",
+            (uid_t, "Atleta Swap", "atleta_swap_97", "atleta"),
+        )
+        d1 = datetime.now().strftime("%Y-%m-%d")
+        d2 = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+
+        cur = conn.execute(
+            """
+            INSERT INTO entrenamientos
+                (usuario_id, fecha, titulo, deporte, distancia_km, tiempo_total_s, tiempo_formateado, ritmo_medio_minkm, fit_hash)
+            VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
+            """,
+            (uid_t, f"{d1} 09:14:52", "Series 5x2000 (Rec 400)", 16.3, 5117, "01:25:17", "5:13", "swap_rodaje_1"),
+        )
+        id_rodaje = cur.lastrowid
+        conn.execute(
+            """
+            INSERT INTO series_laps
+                (entrenamiento_id, lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, tipo_intervalo)
+            VALUES (?, 1, 16296.7, 5117.2, '01:25:17', '5:14', 'serie')
+            """,
+            (id_rodaje,),
+        )
+        conn.commit()
+        conn.close()
+
+        plan_semana = [
+            {
+                "fecha": d1,
+                "dia_semana": "Martes",
+                "descripcion": "5x2000\nrec 400",
+                "titulo_sugerido": "Series 5x2000 (Rec 400)",
+                "es_descanso": False,
+                "es_series": True,
+            },
+            {
+                "fecha": d2,
+                "dia_semana": "Miércoles",
+                "descripcion": "14kms\n@z1",
+                "titulo_sugerido": "Rodaje 14 kms",
+                "es_descanso": False,
+                "es_series": False,
+            },
+        ]
+
+        # (a) Día 1: solo está hecho el rodaje continuo
+        res_a = plan_entrenador.conciliar_plan_con_garmin(plan_semana, usuario_id=uid_t)
+        comp_a = res_a["comparativa"]
+        dia_series_a = next(c for c in comp_a if c["fecha"] == d1)
+        dia_rodaje_a = next(c for c in comp_a if c["fecha"] == d2)
+        assert dia_series_a["garmin_entreno"] is None, f"REGRESIÓN: rodaje continuo marcó cumplidas las series: {dia_series_a}"
+        assert dia_rodaje_a["garmin_entreno"] and dia_rodaje_a["garmin_entreno"]["id"] == id_rodaje, (
+            f"REGRESIÓN: el plan de mañana no reclamó el rodaje adelantado: {dia_rodaje_a}"
+        )
+        assert "Movido (-1" in dia_rodaje_a.get("estado", ""), f"Estado inesperado: {dia_rodaje_a.get('estado')}"
+
+        plan_entrenador.aplicar_etiquetas_entrenador(comp_a)
+        conn = database.get_connection()
+        tit_a = conn.execute("SELECT titulo FROM entrenamientos WHERE id = ?", (id_rodaje,)).fetchone()["titulo"]
+        conn.close()
+        assert tit_a == "Rodaje 14 kms", f"REGRESIÓN: título tras conciliar fue '{tit_a}' en lugar de 'Rodaje 14 kms'"
+
+        es_series_fn, _, _ = _extraer_funcion_app("es_sesion_series_real", {"database": database})
+        assert es_series_fn(id_rodaje, f"{d1} 09:14:52", tit_a, "", plan_comparativa=comp_a) is False, (
+            "REGRESIÓN: es_sesion_series_real clasificó el rodaje continuo como sesión de series"
+        )
+
+        # (b) Al día siguiente (ayer=Series con rodaje, hoy=Rodaje con las 5x2000 hechas) -> intercambio completo
+        d_ayer = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        d_hoy = d1
+        conn = database.get_connection()
+        conn.execute("UPDATE entrenamientos SET fecha = ? WHERE id = ?", (f"{d_ayer} 09:14:52", id_rodaje))
+        cur_s = conn.execute(
+            """
+            INSERT INTO entrenamientos
+                (usuario_id, fecha, titulo, deporte, distancia_km, tiempo_total_s, tiempo_formateado, ritmo_medio_minkm, fit_hash)
+            VALUES (?, ?, ?, 'running', ?, ?, ?, ?, ?)
+            """,
+            (uid_t, f"{d_hoy} 09:30:00", "Rodaje", 12.4, 3100, "51:40", "4:10", "swap_series_2"),
+        )
+        id_series = cur_s.lastrowid
+        for lap_idx in range(1, 10):
+            es_rep = (lap_idx % 2 == 1)
+            conn.execute(
+                """
+                INSERT INTO series_laps
+                    (entrenamiento_id, lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, tipo_intervalo)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    id_series,
+                    lap_idx,
+                    2000.0 if es_rep else 400.0,
+                    460.0 if es_rep else 136.0,
+                    "07:40" if es_rep else "02:16",
+                    "3:50" if es_rep else "5:40",
+                    "serie" if es_rep else "recuperacion",
+                ),
+            )
+        conn.commit()
+        conn.close()
+
+        plan_semana_b = [
+            {
+                "fecha": d_ayer,
+                "dia_semana": "Martes",
+                "descripcion": "5x2000\nrec 400",
+                "titulo_sugerido": "Series 5x2000 (Rec 400)",
+                "es_descanso": False,
+                "es_series": True,
+            },
+            {
+                "fecha": d_hoy,
+                "dia_semana": "Miércoles",
+                "descripcion": "14kms\n@z1",
+                "titulo_sugerido": "Rodaje 14 kms",
+                "es_descanso": False,
+                "es_series": False,
+            },
+        ]
+
+        res_b = plan_entrenador.conciliar_plan_con_garmin(plan_semana_b, usuario_id=uid_t)
+        comp_b = res_b["comparativa"]
+        dia_series_b = next(c for c in comp_b if c["fecha"] == d_ayer)
+        dia_rodaje_b = next(c for c in comp_b if c["fecha"] == d_hoy)
+        assert dia_series_b["garmin_entreno"] and dia_series_b["garmin_entreno"]["id"] == id_series, (
+            f"REGRESIÓN intercambio completo series: {dia_series_b}"
+        )
+        assert dia_rodaje_b["garmin_entreno"] and dia_rodaje_b["garmin_entreno"]["id"] == id_rodaje, (
+            f"REGRESIÓN intercambio completo rodaje: {dia_rodaje_b}"
+        )
+
+        plan_entrenador.aplicar_etiquetas_entrenador(comp_b)
+        conn = database.get_connection()
+        tit_r_b = conn.execute("SELECT titulo FROM entrenamientos WHERE id = ?", (id_rodaje,)).fetchone()["titulo"]
+        tit_s_b = conn.execute("SELECT titulo FROM entrenamientos WHERE id = ?", (id_series,)).fetchone()["titulo"]
+        conn.close()
+        assert tit_r_b == "Rodaje 14 kms" and tit_s_b == "Series 5x2000 (Rec 400)", (
+            f"REGRESIÓN etiquetas tras swap: rodaje='{tit_r_b}', series='{tit_s_b}'"
+        )
+
+        buscar_plan_fn, _, _ = _extraer_funcion_app(
+            "_buscar_plan_para_entreno", {"Optional": Optional, "Dict": Dict, "Any": Any}
+        )
+        match_id = buscar_plan_fn(comp_b, id_rodaje, d_ayer)
+        assert match_id and match_id["titulo_sugerido"] == "Rodaje 14 kms", (
+            f"REGRESIÓN: _buscar_plan_para_entreno priorizó fecha sobre garmin_entreno.id: {match_id}"
+        )
+    finally:
+        database.DB_PATH = orig_db
+        database.set_batch_sync(False)
+        if os.path.exists(tmp_db):
+            try:
+                os.remove(tmp_db)
+            except OSError:
+                pass
+
+
 def main():
     tests = [
         ("01. Sintaxis de todos los módulos", test_01_sintaxis_modulos),
@@ -791,6 +975,7 @@ def main():
         ("11. Oleada 3: caché planes, Monitor XSS y sync atómico", test_11_oleada3_cache_monitor_y_sync_atomico),
         ("12. COROS auto-renovación silenciosa ante result=1019", test_12_coros_autorenovacion_silenciosa),
         ("13. Pull automático Git SHA en app.py y dedup garmin_connect_", test_13_sync_nube_blob_y_dedup_garmin),
+        ("14. Conciliación con intercambio de días Series ↔ Rodaje", test_14_conciliacion_intercambio_series_rodaje),
     ]
     for titulo, fn in tests:
         fn()
