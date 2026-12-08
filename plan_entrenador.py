@@ -354,18 +354,30 @@ def _es_plan_series_estructuradas(p: Dict[str, Any]) -> bool:
     desc = f"{p.get('descripcion') or ''} {p.get('titulo_sugerido') or ''}".lower()
     if "test" in desc or "control" in desc:
         return True
-    for m in re.finditer(r'(\d+)\s*x\s*(\d+(?:\.\d{3})*)(?:k|km|m)?', desc):
+    for m in re.finditer(r"(\d+)\s*x\s*(\d+(?:[.,]\d{1,3})?)\s*(km|k|m|'|min)?", desc):
         reps = int(m.group(1))
-        dist_raw = int(m.group(2).replace(".", ""))
-        if reps >= 2 and dist_raw >= 150:
+        raw_num = m.group(2)
+        unit = m.group(3) or ""
+        if reps < 2:
+            continue
+        if unit in ("k", "km"):
+            if float(raw_num.replace(",", ".")) >= 1.0:
+                return True
+            continue
+        if unit in ("'", "min"):
+            if float(raw_num.replace(",", ".")) >= 2.0:
+                return True
+            continue
+        clean_digits = re.sub(r'[.,]', '', raw_num) if re.match(r'^\d+\.\d{3}$', raw_num) else raw_num.replace(",", ".")
+        if float(clean_digits) >= 150:
             return True
     return False
 
 def _clasificar_estructura_real(e: Dict[str, Any], laps: List[Dict[str, Any]]) -> Optional[str]:
     """
     Clasifica un entrenamiento real según sus laps:
-    - 'series': tiene >= 2 series activas y >= 1 recuperación.
-    - 'continuo': sesión continua de 1 única vuelta (> 5 km) sin desglose de series.
+    - 'series': sesiones con >= 2 series y >= 1 recuperación, o test estructurado de 3-4 laps con tramo rápido central.
+    - 'continuo': sesión continua de 1 vuelta (> 5 km), 2 laps estables o auto-lap uniforme (1 km / 5 km) sin recuperaciones.
     - None: estructura ambigua o sin tabla de laps disponible.
     """
     if not laps:
@@ -373,11 +385,39 @@ def _clasificar_estructura_real(e: Dict[str, Any], laps: List[Dict[str, Any]]) -
     dist_km = float(e.get("distancia_km") or 0.0)
     if len(laps) == 1 and dist_km > 5.0:
         return "continuo"
+    paces = [(i, float(l.get("distancia_m") or 0), float(l.get("tiempo_s") or 0)) for i, l in enumerate(laps)]
+    pace_skm = {i: (t / d) * 1000.0 for i, d, t in paces if d > 0 and t > 0}
+    if len(laps) == 2 and dist_km > 5.0:
+        d0, d1 = paces[0][1], paces[1][1]
+        if d0 > 500 and d1 > 500 and 0 in pace_skm and 1 in pace_skm and abs(pace_skm[0] - pace_skm[1]) <= 30.0:
+            return "continuo"
+        return None
     if len(laps) >= 3:
         try:
             _, res = database.clasificar_vueltas_sesion(laps)
-            if res.get("num_series", 0) >= 2 and res.get("num_recuperaciones", 0) >= 1:
+            n_ser = res.get("num_series", 0)
+            n_rec = res.get("num_recuperaciones", 0)
+            if n_ser >= 2 and n_rec >= 1:
                 return "series"
+            if len(laps) in (3, 4) and n_ser == 1 and pace_skm:
+                i0 = min(pace_skm, key=lambda idx: pace_skm[idx])
+                if 0 < i0 < len(laps) - 1:
+                    d_s = paces[i0][1]
+                    otros_p = [pace_skm[j] for j in range(len(laps)) if j != i0 and j in pace_skm and paces[j][1] >= 800]
+                    if 1500 <= d_s <= 4000 and otros_p and (min(otros_p) - pace_skm[i0]) >= 25.0:
+                        return "series"
+            if dist_km > 5.0:
+                if n_ser == 0:
+                    return "continuo"
+                long_paces = [pace_skm[i] for i, d, _ in paces if d >= 800 and i in pace_skm]
+                spread = (max(long_paces) - min(long_paces)) if len(long_paces) >= 2 else 0.0
+                if n_rec == 0 and spread <= 35.0:
+                    dists_interior = [d for _, d, _ in paces[:-1]]
+                    max_d = max(d for _, d, _ in paces)
+                    if len(laps) <= 5 and all(d >= 2500 for d in dists_interior):
+                        return "continuo"
+                    if len(laps) >= 4 and max_d <= 1150 and all(850 <= d <= 1150 for d in dists_interior):
+                        return "continuo"
         except Exception:
             pass
     return None
@@ -417,9 +457,9 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
 
     fecha_min = min(p["fecha"] for p in plan_dias)
     fecha_max = max(p["fecha"] for p in plan_dias)
-    # Extender 3 días por posibles desplazamientos
-    fecha_min_ext = (datetime.strptime(fecha_min, "%Y-%m-%d") - timedelta(days=2)).strftime("%Y-%m-%d")
-    fecha_max_ext = (datetime.strptime(fecha_max, "%Y-%m-%d") + timedelta(days=2)).strftime("%Y-%m-%d")
+    # Extender 3 días por posibles desplazamientos e intercambios (±3 días)
+    fecha_min_ext = (datetime.strptime(fecha_min, "%Y-%m-%d") - timedelta(days=3)).strftime("%Y-%m-%d")
+    fecha_max_ext = (datetime.strptime(fecha_max, "%Y-%m-%d") + timedelta(days=3)).strftime("%Y-%m-%d")
 
     cursor.execute("""
         SELECT id, fecha, titulo, distancia_km, tiempo_formateado, ritmo_medio_minkm, notas_entrenador
@@ -485,22 +525,25 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
 
             diferir_por_intercambio = False
             if not es_descanso and _hay_desajuste_estructural(p, e_real, laps_real):
-                f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
-                for offset in (1, -1, 2, -2):
-                    f_adj = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
-                    p_adj = plan_por_fecha.get(f_adj)
-                    if not p_adj or p_adj.get("es_descanso"):
-                        continue
-                    if _hay_desajuste_estructural(p_adj, e_real, laps_real):
-                        continue
-                    cands_adj = mapa_reales.get(f_adj, [])
-                    if not cands_adj:
-                        diferir_por_intercambio = True
-                        break
-                    e_adj = max(cands_adj, key=lambda x: float(x.get("distancia_km") or 0.0))
-                    if _hay_desajuste_estructural(p_adj, e_adj, laps_por_entreno.get(e_adj["id"], [])):
-                        diferir_por_intercambio = True
-                        break
+                if f_plan >= hoy_str:
+                    diferir_por_intercambio = True
+                else:
+                    f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
+                    for offset in (1, -1, 2, -2, 3, -3):
+                        f_adj = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+                        p_adj = plan_por_fecha.get(f_adj)
+                        if not p_adj or p_adj.get("es_descanso"):
+                            continue
+                        if _hay_desajuste_estructural(p_adj, e_real, laps_real):
+                            continue
+                        cands_adj = mapa_reales.get(f_adj, [])
+                        if not cands_adj:
+                            diferir_por_intercambio = True
+                            break
+                        e_adj = max(cands_adj, key=lambda x: float(x.get("distancia_km") or 0.0))
+                        if _hay_desajuste_estructural(p_adj, e_adj, laps_por_entreno.get(e_adj["id"], [])):
+                            diferir_por_intercambio = True
+                            break
 
             if diferir_por_intercambio:
                 posibles_diferidos.add(idx)
@@ -538,46 +581,55 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
         items_map[idx] = item
 
     # ==================== PASO 2: BUSCAR DESPLAZAMIENTOS E INTERCAMBIOS EN ENTRENOS LIBRES ====================
-    # Paso 2A: Primero emparejar desplazamientos estructuralmente compatibles (incluye días futuros hechos por adelantado <= hoy)
-    for idx, p in enumerate(plan_dias):
-        f_plan = p["fecha"]
-        item = items_map[idx]
-        if p["es_descanso"] or item["garmin_entreno"] is not None:
-            continue
-
-        f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
-        offsets_buscar = (-1, -2) if f_plan > hoy_str else (1, -1, 2, -2)
-        desplazado_encontrado = None
-
-        for offset in offsets_buscar:
-            f_cand = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
-            if f_plan >= hoy_str and f_cand > hoy_str:
+    # Paso 2A: Primero emparejar desplazamientos estructuralmente compatibles (±1/±2 días, y ±3 si hubo intercambio diferido)
+    for ronda_offsets in ((1, -1, 2, -2), (3, -3)):
+        for idx, p in enumerate(plan_dias):
+            f_plan = p["fecha"]
+            item = items_map[idx]
+            if p["es_descanso"] or item["garmin_entreno"] is not None:
                 continue
-            if f_cand in mapa_reales:
-                for cand in mapa_reales[f_cand]:
-                    if cand["id"] not in ids_reales_asignados:
-                        laps_c = laps_por_entreno.get(cand["id"], [])
-                        if not _hay_desajuste_estructural(p, cand, laps_c):
-                            desplazado_encontrado = (cand, offset, f_cand)
-                            break
+
+            f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
+            offsets_buscar = tuple(o for o in ronda_offsets if o < 0) if f_plan > hoy_str else ronda_offsets
+            desplazado_encontrado = None
+
+            for offset in offsets_buscar:
+                f_cand = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+                if f_plan >= hoy_str and f_cand > hoy_str:
+                    continue
+                if ronda_offsets == (3, -3) and idx not in posibles_diferidos and not any(
+                    _hay_desajuste_estructural(plan_por_fecha.get(f_cand, {}), c, laps_por_entreno.get(c["id"], []))
+                    for c in mapa_reales.get(f_cand, [])
+                    if c["id"] not in ids_reales_asignados and f_cand in plan_por_fecha
+                ):
+                    # Solo ampliar a ±3 días si el entreno proviene de un día con intercambio estructural diferido
+                    if f_cand not in {plan_dias[j]["fecha"] for j in posibles_diferidos}:
+                        continue
+                if f_cand in mapa_reales:
+                    for cand in mapa_reales[f_cand]:
+                        if cand["id"] not in ids_reales_asignados:
+                            laps_c = laps_por_entreno.get(cand["id"], [])
+                            if not _hay_desajuste_estructural(p, cand, laps_c):
+                                desplazado_encontrado = (cand, offset, f_cand)
+                                break
+                if desplazado_encontrado:
+                    break
+
             if desplazado_encontrado:
-                break
+                e_mov, offset, f_mov = desplazado_encontrado
+                item["garmin_entreno"] = e_mov
+                item["diferencia_dias"] = offset
+                item["estado"] = f"🔄 Movido ({'+' if offset > 0 else ''}{offset} días)"
+                ids_reales_asignados.add(e_mov["id"])
 
-        if desplazado_encontrado:
-            e_mov, offset, f_mov = desplazado_encontrado
-            item["garmin_entreno"] = e_mov
-            item["diferencia_dias"] = offset
-            item["estado"] = f"🔄 Movido ({'+' if offset > 0 else ''}{offset} días)"
-            ids_reales_asignados.add(e_mov["id"])
-
-            preguntas_discrepancias.append({
-                "tipo": "entreno_movido",
-                "plan_fecha": f_plan,
-                "real_fecha": f_mov,
-                "entreno_id": e_mov["id"],
-                "plan_desc": p["titulo_sugerido"],
-                "mensaje": f"¿El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) lo realizaste el día {f_mov}? En tu Garmin aparece ese día una sesión de {e_mov['distancia_km']} km (*{e_mov['titulo']}*)."
-            })
+                preguntas_discrepancias.append({
+                    "tipo": "entreno_movido",
+                    "plan_fecha": f_plan,
+                    "real_fecha": f_mov,
+                    "entreno_id": e_mov["id"],
+                    "plan_desc": p["titulo_sugerido"],
+                    "mensaje": f"¿El entrenamiento del {p['dia_semana']} {f_plan} (*{p['titulo_sugerido']}*) lo realizaste el día {f_mov}? En tu Garmin aparece ese día una sesión de {e_mov['distancia_km']} km (*{e_mov['titulo']}*)."
+                })
 
     # Paso 2B: Fallback para días pasados aún sin asignar (solo si queda entreno huérfano sin mejor destino)
     for idx, p in enumerate(plan_dias):
