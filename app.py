@@ -2342,6 +2342,72 @@ with tab_plan:
             if any(p["fecha"] == item["fecha"] and p["semana"] == semana_sel for p in plan_dias)
         ]
 
+        if len(dias_semana_sel) >= 2:
+            with st.expander("🔄 Intercambiar o reorganizar días de esta semana", expanded=False):
+                opciones_swap = {
+                    f"{d['dia_semana']} ({d['fecha']}) — {d['titulo_sugerido']}": d
+                    for d in dias_semana_sel
+                }
+                etiquetas_swap = list(opciones_swap.keys())
+                sw_c1, sw_c2, sw_c3 = st.columns([2, 2, 1.3])
+                with sw_c1:
+                    sel_sw1 = st.selectbox("Día A:", etiquetas_swap, index=0, key=f"sel_swap_a_u{usuario_id}_{def_idx}")
+                with sw_c2:
+                    sel_sw2 = st.selectbox("Día B:", etiquetas_swap, index=min(1, len(etiquetas_swap) - 1), key=f"sel_swap_b_u{usuario_id}_{def_idx}")
+                with sw_c3:
+                    st.write("")
+                    if st.button("🔄 Intercambiar", use_container_width=True, key=f"btn_swap_dias_u{usuario_id}_{def_idx}"):
+                        d_a = opciones_swap[sel_sw1]
+                        d_b = opciones_swap[sel_sw2]
+                        if d_a["fecha"] != d_b["fecha"]:
+                            raw_por_fecha = {p["fecha"]: p for p in plan_dias if p.get("fecha")}
+                            semana_editada = [dict(x) for x in dias_semana_sel]
+                            ia = next(i for i, x in enumerate(semana_editada) if x["fecha"] == d_a["fecha"])
+                            ib = next(i for i, x in enumerate(semana_editada) if x["fecha"] == d_b["fecha"])
+                            campos_sesion = ("plan_descripcion", "titulo_sugerido", "es_descanso", "es_series", "es_carrera", "nota_cambio")
+                            snap_a = {k: semana_editada[ia].get(k) for k in campos_sesion}
+                            snap_b = {k: semana_editada[ib].get(k) for k in campos_sesion}
+                            for k in campos_sesion:
+                                semana_editada[ia][k] = snap_b[k]
+                                semana_editada[ib][k] = snap_a[k]
+                            semana_editada[ia]["nota_cambio"] = f"Del {d_b.get('dia_semana', '')} ({d_b['fecha'][5:]})"
+                            semana_editada[ib]["nota_cambio"] = f"Del {d_a.get('dia_semana', '')} ({d_a['fecha'][5:]})"
+                            ajustes_nuevos = []
+                            fechas_a_borrar = []
+                            for x in semana_editada:
+                                orig_raw = raw_por_fecha.get(x["fecha"])
+                                if orig_raw and x.get("titulo_sugerido") == orig_raw.get("titulo_sugerido") and x.get("plan_descripcion") == orig_raw.get("descripcion"):
+                                    fechas_a_borrar.append(x["fecha"])
+                                else:
+                                    ajustes_nuevos.append({
+                                        "fecha": x["fecha"],
+                                        "descripcion": x.get("plan_descripcion", ""),
+                                        "titulo_sugerido": x.get("titulo_sugerido", ""),
+                                        "es_descanso": bool(x.get("es_descanso")),
+                                        "es_series": bool(x.get("es_series")),
+                                        "es_carrera": bool(x.get("es_carrera")),
+                                        "nota_cambio": x.get("nota_cambio") or "",
+                                    })
+                            if fechas_a_borrar:
+                                database.eliminar_ajustes_plan_fechas(usuario_id, fechas_a_borrar)
+                            if ajustes_nuevos:
+                                database.guardar_ajustes_plan_dias(usuario_id, ajustes_nuevos)
+                            res_re = plan_entrenador.conciliar_plan_con_garmin(plan_dias, usuario_id=usuario_id)
+                            plan_entrenador.aplicar_etiquetas_entrenador(res_re.get("comparativa", []))
+                            database.persistir_base_datos(f"Intercambio manual plan u{usuario_id}: {d_a['fecha']} <-> {d_b['fecha']} [skip ci]")
+                            st.success("¡Días intercambiados y guardados!")
+                            st.rerun()
+                ajustes_act = database.obtener_ajustes_plan_usuario(usuario_id)
+                fechas_con_ajuste = [d["fecha"] for d in dias_semana_sel if d["fecha"] in ajustes_act]
+                if fechas_con_ajuste:
+                    if st.button("↩️ Restaurar semana al orden original de Google Docs", key=f"btn_reset_swap_u{usuario_id}_{def_idx}"):
+                        database.eliminar_ajustes_plan_fechas(usuario_id, fechas_con_ajuste)
+                        res_re = plan_entrenador.conciliar_plan_con_garmin(plan_dias, usuario_id=usuario_id)
+                        plan_entrenador.aplicar_etiquetas_entrenador(res_re.get("comparativa", []))
+                        database.persistir_base_datos(f"Restaurado plan original u{usuario_id} [skip ci]")
+                        st.success("Semana restaurada al documento original.")
+                        st.rerun()
+
         for item in dias_semana_sel:
             with st.container():
                 c_dia, c_plan, c_garmin, c_estado = st.columns([1.5, 3.5, 3, 1.5])
