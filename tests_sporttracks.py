@@ -1092,6 +1092,20 @@ def test_14_conciliacion_intercambio_series_rodaje():
         by_f_cal = {c["fecha"]: c for c in cal_cad}
         assert by_f_cal[d_m]["titulo_sugerido"] == "Rodaje 14 kms" and by_f_cal[d_x]["titulo_sugerido"] == "Series 5x2000 (Rec 400)"
         assert by_f_cal[d_j]["titulo_sugerido"] == "Rodaje 12 kms" and by_f_cal[d_s]["titulo_sugerido"] == "Series 20x300"
+
+        # (f) Ajustes manuales en plan_ajustes_dias (Jue=Rodaje 12 kms, Vie=Series 20x300, Sáb=Descanso)
+        database.guardar_ajustes_plan_dias(95, [
+            {"fecha": d_j, "descripcion": "12kms @z1", "titulo_sugerido": "Rodaje 12 kms", "es_descanso": False, "es_series": False, "nota_cambio": "Del Sábado"},
+            {"fecha": d_v, "descripcion": "20x300 rec 100m", "titulo_sugerido": "Series 20x300", "es_descanso": False, "es_series": True, "nota_cambio": "Del Jueves"},
+            {"fecha": d_s, "descripcion": "Descanso", "titulo_sugerido": "Descanso", "es_descanso": True, "es_series": False, "nota_cambio": "Del Viernes"},
+        ])
+        comp_aj = plan_entrenador.conciliar_plan_con_garmin(plan_cad, usuario_id=95)["comparativa"]
+        cal_aj = {c["fecha"]: c for c in plan_entrenador.organizar_calendario_semana(comp_aj)}
+        assert cal_aj[d_j]["titulo_sugerido"] == "Rodaje 12 kms" and cal_aj[d_j]["garmin_entreno"]["id"] == e3_id
+        assert cal_aj[d_v]["titulo_sugerido"] == "Series 20x300" and cal_aj[d_v]["garmin_entreno"] is None
+        assert cal_aj[d_s]["titulo_sugerido"] == "Descanso" and cal_aj[d_s]["es_descanso"] is True
+        database.eliminar_ajustes_plan_fechas(95, [d_j, d_v, d_s])
+        assert database.obtener_ajustes_plan_usuario(95) == {}
     finally:
         database.DB_PATH = orig_db
         database.set_batch_sync(False)
