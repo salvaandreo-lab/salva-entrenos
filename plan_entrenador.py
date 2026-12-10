@@ -93,6 +93,24 @@ class GoogleDocTableParser(HTMLParser):
         if self.in_cell:
             self.cell_data.append(data)
 
+def _limpiar_texto_para_series(texto: str) -> str:
+    """Enmascara ritmos (2x4'00"), sprints en segundos (4x10"), rectas y bloques de metrónomo en rodajes."""
+    s = texto
+    # Ritmos tipo 2x4'00" o 2x3'55" dentro de la descripción
+    s = re.sub(r"\b\d+\s*x\s*\d+\s*['’]\s*\d{2}\s*[\"”]*", " ", s)
+    # Cuestas/sprints en segundos tipo 4x10"
+    s = re.sub(r'\b\d+(?:-\d+)?\s*x\s*\d+\s*["”](?!\s*\d)', " ", s)
+    # Rectas de activación cortas acompañando rodaje
+    if re.search(r'\b\d+(?:[.,]\d+)?\s*kms?\b', s, re.IGNORECASE):
+        s = re.sub(r'\b\d+(?:-\d+)?\s*x\s*\d+(?:-\d+)?\s*m?\s*rectas\b', " ", s, flags=re.IGNORECASE)
+        if re.search(r'metr[oó]nomo', s, re.IGNORECASE):
+            s = re.sub(r"\b\d+\s*x\s*\d+\s*['’m]?\b", " ", s, flags=re.IGNORECASE)
+    return s
+
+def _formatear_km_plan(raw_km: str) -> str:
+    val = float(raw_km.replace(",", "."))
+    return str(int(val)) if val.is_integer() else f"{val:g}"
+
 def generar_titulo_amigable(texto_plan: str) -> str:
     """Genera un título corto y representativo a partir de la descripción del entrenador."""
     t = texto_plan.strip()
@@ -101,9 +119,10 @@ def generar_titulo_amigable(texto_plan: str) -> str:
     # Separar con espacios zonas como @z1, @z2 para evitar que se peguen a números
     t = re.sub(r'(@z\d+)', r'\1 ', t)
     t = re.sub(r'([A-Za-z]+)(\d+x\d+)', r'\1 \2', t)
+    t_series = _limpiar_texto_para_series(t)
 
     # Caso competición real (descartar sesiones de series/rodajes que mencionan @Ritmo Maratón o @Ritmo Carrera)
-    es_sesion_con_series = bool(re.search(r'\b\d+\s*x\s*\d+', t, re.IGNORECASE))
+    es_sesion_con_series = bool(re.search(r'\b\d+\s*x\s*\d+', t_series, re.IGNORECASE))
     es_ref_ritmo = bool(re.search(r'@?\s*ritmo\s+(?:de\s+)?(?:marat[oó]n|media|carrera)', t, re.IGNORECASE))
     if not es_sesion_con_series and not es_ref_ritmo and any(
         k in t.upper() for k in ("MEDIA MARATÓN", "MARATÓN", "CARRERA", "SAN SILVESTRE", "COMPETICIÓN")
@@ -114,11 +133,20 @@ def generar_titulo_amigable(texto_plan: str) -> str:
             re.IGNORECASE,
         )
         if match_carrera:
-            return (match_carrera.group(1) or match_carrera.group(2)).strip().strip('“”"')
+            tit_c = (match_carrera.group(1) or match_carrera.group(2)).strip().strip('“”"')
+            tit_c = re.sub(r'^[^\wA-ZÁÉÍÓÚÑ]+', '', tit_c).strip()
+            if tit_c:
+                return tit_c
+        t_sin_emoji = re.sub(r'^[^\w\d]+', '', t).strip()
+        m_nombre = re.match(r'^([^\n\r(—–]+)', t_sin_emoji)
+        if m_nombre:
+            cand_c = m_nombre.group(1).strip().strip('“”"')
+            if len(cand_c) >= 4:
+                return cand_c[:45]
         return "Competición"
 
     # Caso Series (ej: 8x1000, 15x400, 5x2000, 8x300 + 1000m, 5x1.000m, 5x1k) usando límites de palabra
-    match_series = re.search(r'\b(\d+\s*x\s*\d+(?:\.\d{3})*(?:km?|m)?)\b\s*(?:Rec\s*([0-9’"”\s]+))?', t, re.IGNORECASE)
+    match_series = re.search(r'\b(\d+\s*x\s*\d+(?:\.\d{3})*(?:km?|m)?)\b\s*(?:Rec\s*([0-9’"”\s]+))?', t_series, re.IGNORECASE)
     if match_series:
         serie_name = re.sub(r'\s+', '', match_series.group(1))
         serie_name = re.sub(r'(\d+)\.(\d{3})', r'\1\2', serie_name)
@@ -129,7 +157,7 @@ def generar_titulo_amigable(texto_plan: str) -> str:
 
         # Comprobar si hay una serie o bloque adicional posterior (ej: 1000m @ 3.30, + 1x1000, + 1000m)
         pos_fin = match_series.end()
-        resto = t[pos_fin:]
+        resto = t_series[pos_fin:]
         m_extra = re.search(r'(?:[\+\n\r]+|\brec\s+[^\n\r]+[\n\r]+)\s*(?:(\d+\s*x\s*\d+m?)|(\b\d{3,4}\s*m?\b))\s*(?:@\s*([0-9\.:]+))?', resto, re.IGNORECASE)
         extra = ""
         if m_extra:
@@ -151,23 +179,30 @@ def generar_titulo_amigable(texto_plan: str) -> str:
 
     # Caso Long Run / Tirada Larga
     if "LONG RUN" in t.upper() or "TIRADA" in t.upper():
-        match_km = re.search(r'\b(\d+)\s*kms?', t, re.IGNORECASE)
-        km_str = f" {match_km.group(1)}k" if match_km else ""
+        match_km = re.search(r'(?:\d+(?:[.,]\d+)?\s*-\s*)?(\d+(?:[.,]\d+)?)\s*kms?\b', t, re.IGNORECASE)
+        km_str = f" {_formatear_km_plan(match_km.group(1))}k" if match_km else ""
         return f"Long Run{km_str} @z1/z2"
 
     # Caso Test / Control
     if "test" in t.lower() or "control" in t.lower():
-        match_km = re.search(r'\b(\d+)\s*kms?', t, re.IGNORECASE)
-        km_str = f" {match_km.group(1)}k" if match_km else ""
+        match_km = re.search(r'(?:\d+(?:[.,]\d+)?\s*-\s*)?(\d+(?:[.,]\d+)?)\s*kms?\b', t, re.IGNORECASE)
+        km_str = f" {_formatear_km_plan(match_km.group(1))}k" if match_km else ""
         return f"Test{km_str}"
 
-    # Caso Rodaje estándar
-    match_rodaje = re.search(r'\b(\d+)\s*kms?', t, re.IGNORECASE)
+    # Caso Rodaje estándar (soporta 8,20 km -> 8.2 kms y rangos 5-6 km -> 6 kms)
+    match_rodaje = re.search(r'(?:\d+(?:[.,]\d+)?\s*-\s*)?(\d+(?:[.,]\d+)?)\s*kms?\b', t, re.IGNORECASE)
     if match_rodaje:
-        km = match_rodaje.group(1)
-        if "fuerza" in t.lower():
+        km = _formatear_km_plan(match_rodaje.group(1))
+        t_l = t.lower()
+        if "fuerza" in t_l:
             return f"Rodaje {km}k + Fuerza"
-        elif "progresivo" in t.lower() or "4x100" in t:
+        elif "cuestas" in t_l:
+            return f"Rodaje {km}k + Cuestas"
+        elif "metrónomo" in t_l or "metronomo" in t_l:
+            return f"Rodaje {km}k (Metrónomo)"
+        elif "rectas" in t_l:
+            return f"Activación {km}k + Rectas"
+        elif "progresivo" in t_l or "4x100" in t_l:
             return f"Activación {km}k + 4x100m"
         return f"Rodaje {km} kms"
 
@@ -313,13 +348,17 @@ def descargar_plan_entrenador(doc_url: Optional[str] = None, anio_defecto: Optio
                 fecha_dia = fecha_lunes + timedelta(days=i)
                 fecha_str = fecha_dia.strftime("%Y-%m-%d")
 
-                es_descanso = "descanso" in texto_entreno.lower()
+                t_low = texto_entreno.lower()
+                t_limpio_ser = _limpiar_texto_para_series(texto_entreno)
+                es_descanso = (
+                    "descanso" in t_low
+                    and not ("descanso activo" in t_low and bool(re.search(r'\d+(?:[.,]\d+)?\s*kms?\b', t_low)))
+                )
                 es_series = bool(
-                    re.search(r'\d+\s*x\s*\d+', texto_entreno, re.IGNORECASE)
+                    re.search(r'\b\d+\s*x\s*\d+', t_limpio_ser, re.IGNORECASE)
                     or "test" in texto_entreno.lower()
                     or "control" in texto_entreno.lower()
                 )
-                t_low = texto_entreno.lower()
                 es_ref_ritmo_carrera = bool(re.search(r'@?\s*ritmo\s+(?:de\s+)?(?:marat[oó]n|media|carrera)', t_low))
                 es_carrera = (
                     not es_series
