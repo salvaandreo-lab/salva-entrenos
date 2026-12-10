@@ -200,7 +200,25 @@ def init_db():
     )
     """)
 
-    # 6. Usuarios iniciales del Team Ardil si la tabla está vacía (Míster id=2 primero por FK entrenador_id)
+    # 6. Ajustes manuales de planificación por atleta (intercambios/reorganización de días sin alterar Google Docs)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS plan_ajustes_dias (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        usuario_id INTEGER NOT NULL,
+        fecha TEXT NOT NULL,
+        descripcion TEXT NOT NULL,
+        titulo_sugerido TEXT NOT NULL,
+        es_descanso INTEGER DEFAULT 0,
+        es_series INTEGER DEFAULT 0,
+        es_carrera INTEGER DEFAULT 0,
+        nota_cambio TEXT DEFAULT '',
+        actualizado_en TEXT DEFAULT CURRENT_TIMESTAMP,
+        FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
+        UNIQUE(usuario_id, fecha)
+    )
+    """)
+
+    # 7. Usuarios iniciales del Team Ardil si la tabla está vacía (Míster id=2 primero por FK entrenador_id)
     cursor.execute("SELECT COUNT(*) FROM usuarios")
     if cursor.fetchone()[0] == 0:
         usuarios_seed = [
@@ -1116,6 +1134,7 @@ def obtener_resumen_equipo(entrenador_id: Optional[int] = None) -> Dict[str, Any
         try:
             import plan_entrenador
             p_dias = plan_entrenador.descargar_plan_entrenador(doc_url)
+            p_dias = plan_entrenador.aplicar_ajustes_usuario(p_dias, usuario_id=a["id"])
             for p in p_dias:
                 if p.get("fecha") == hoy_str:
                     a["plan_hoy"] = {
@@ -1136,6 +1155,103 @@ def obtener_resumen_equipo(entrenador_id: Optional[int] = None) -> Dict[str, Any
         "total_km_equipo": round(total_km_equipo, 1),
         "atletas": atletas
     }
+
+def obtener_ajustes_plan_usuario(usuario_id: int) -> Dict[str, Dict[str, Any]]:
+    """Devuelve los ajustes manuales de días guardados para un atleta, indexados por fecha YYYY-MM-DD."""
+    conn = None
+    try:
+        conn = get_connection()
+        rows = conn.execute(
+            """
+            SELECT fecha, descripcion, titulo_sugerido, es_descanso, es_series, es_carrera, nota_cambio
+            FROM plan_ajustes_dias
+            WHERE usuario_id = ?
+            """,
+            (usuario_id,),
+        ).fetchall()
+        return {r["fecha"]: dict(r) for r in rows}
+    except Exception:
+        return {}
+    finally:
+        if conn is not None:
+            conn.close()
+
+
+def guardar_ajustes_plan_dias(usuario_id: int, ajustes: List[Dict[str, Any]]) -> int:
+    """Guarda o actualiza ajustes manuales por fecha para un atleta aislado por usuario_id."""
+    if not ajustes:
+        return 0
+    conn = get_connection()
+    try:
+        conn.execute("""
+        CREATE TABLE IF NOT EXISTS plan_ajustes_dias (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            usuario_id INTEGER NOT NULL,
+            fecha TEXT NOT NULL,
+            descripcion TEXT NOT NULL,
+            titulo_sugerido TEXT NOT NULL,
+            es_descanso INTEGER DEFAULT 0,
+            es_series INTEGER DEFAULT 0,
+            es_carrera INTEGER DEFAULT 0,
+            nota_cambio TEXT DEFAULT '',
+            actualizado_en TEXT DEFAULT CURRENT_TIMESTAMP,
+            FOREIGN KEY (usuario_id) REFERENCES usuarios(id) ON DELETE CASCADE,
+            UNIQUE(usuario_id, fecha)
+        )
+        """)
+        for aj in ajustes:
+            conn.execute(
+                """
+                INSERT INTO plan_ajustes_dias
+                    (usuario_id, fecha, descripcion, titulo_sugerido, es_descanso, es_series, es_carrera, nota_cambio, actualizado_en)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                ON CONFLICT(usuario_id, fecha) DO UPDATE SET
+                    descripcion = excluded.descripcion,
+                    titulo_sugerido = excluded.titulo_sugerido,
+                    es_descanso = excluded.es_descanso,
+                    es_series = excluded.es_series,
+                    es_carrera = excluded.es_carrera,
+                    nota_cambio = excluded.nota_cambio,
+                    actualizado_en = CURRENT_TIMESTAMP
+                """,
+                (
+                    usuario_id,
+                    aj["fecha"],
+                    aj.get("descripcion", ""),
+                    aj.get("titulo_sugerido", ""),
+                    1 if aj.get("es_descanso") else 0,
+                    1 if aj.get("es_series") else 0,
+                    1 if aj.get("es_carrera") else 0,
+                    aj.get("nota_cambio", "") or "",
+                ),
+            )
+        conn.commit()
+        return len(ajustes)
+    finally:
+        conn.close()
+
+
+def eliminar_ajustes_plan_fechas(usuario_id: int, fechas: List[str]) -> int:
+    """Elimina los ajustes manuales de unas fechas concretas para restaurar el orden del Google Doc."""
+    if not fechas:
+        return 0
+    conn = None
+    try:
+        conn = get_connection()
+        placeholders = ",".join("?" * len(fechas))
+        cur = conn.execute(
+            f"DELETE FROM plan_ajustes_dias WHERE usuario_id = ? AND fecha IN ({placeholders})",
+            tuple([usuario_id] + list(fechas)),
+        )
+        eliminados = cur.rowcount
+        conn.commit()
+        return eliminados
+    except Exception:
+        return 0
+    finally:
+        if conn is not None:
+            conn.close()
+
 
 def obtener_ultimos_entrenos_equipo(limite: int = 15) -> List[Dict[str, Any]]:
     """Devuelve las últimas actividades de todos los atletas para el feed del Míster."""
