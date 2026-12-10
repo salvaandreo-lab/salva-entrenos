@@ -438,6 +438,31 @@ def _hay_desajuste_estructural(p: Dict[str, Any], e: Dict[str, Any], laps: List[
             return True
     return False
 
+def aplicar_ajustes_usuario(plan_dias: List[Dict[str, Any]], usuario_id: int = 1) -> List[Dict[str, Any]]:
+    """Aplica los reajustes manuales de días guardados en SQLite por el atleta sobre su planning."""
+    if not plan_dias:
+        return []
+    try:
+        ajustes = database.obtener_ajustes_plan_usuario(usuario_id)
+    except Exception:
+        ajustes = {}
+    if not ajustes:
+        return [dict(p) for p in plan_dias]
+    res = []
+    for p in plan_dias:
+        item = dict(p)
+        aj = ajustes.get(item.get("fecha"))
+        if aj:
+            item["descripcion"] = aj["descripcion"]
+            item["titulo_sugerido"] = aj["titulo_sugerido"]
+            item["es_descanso"] = bool(aj.get("es_descanso"))
+            item["es_series"] = bool(aj.get("es_series"))
+            item["es_carrera"] = bool(aj.get("es_carrera"))
+            if aj.get("nota_cambio"):
+                item["nota_cambio"] = aj["nota_cambio"]
+        res.append(item)
+    return res
+
 def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int = 1) -> Dict[str, Any]:
     """
     Compara el plan del entrenador contra los entrenamientos reales en la base de datos de Garmin para un atleta específico.
@@ -454,6 +479,8 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
     if not plan_dias:
         conn.close()
         return {"comparativa": [], "preguntas_discrepancias": []}
+
+    plan_dias = aplicar_ajustes_usuario(plan_dias, usuario_id=usuario_id)
 
     fecha_min = min(p["fecha"] for p in plan_dias)
     fecha_max = max(p["fecha"] for p in plan_dias)
@@ -512,10 +539,13 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
             "titulo_sugerido": p["titulo_sugerido"],
             "es_series": p["es_series"],
             "es_descanso": es_descanso,
+            "es_carrera": bool(p.get("es_carrera")),
             "estado": "Pendiente",
             "garmin_entreno": None,
             "diferencia_dias": 0
         }
+        if p.get("nota_cambio"):
+            item["nota_cambio"] = p["nota_cambio"]
 
         # Comprobar si hay entreno en la fecha exacta
         if f_plan in mapa_reales and mapa_reales[f_plan]:
