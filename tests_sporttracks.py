@@ -1028,6 +1028,70 @@ def test_14_conciliacion_intercambio_series_rodaje():
         cal_b_d2 = next(c for c in cal_b if c["fecha"] == d_hoy)
         assert cal_b_d1["titulo_sugerido"] == "Rodaje 14 kms" and cal_b_d1["garmin_entreno"]["id"] == id_rodaje
         assert cal_b_d2["titulo_sugerido"] == "Series 5x2000 (Rec 400)" and cal_b_d2["garmin_entreno"]["id"] == id_series
+
+        # (e) Semana real con intercambio recíproco (Mar<->Mié) + otro entreno adelantado hoy (Jue<->Sáb):
+        #     cero robos al +1 y biyección sin duplicados ni pautas desaparecidas (Series 20x300)
+        d_m = (datetime.now() - timedelta(days=2)).strftime("%Y-%m-%d")
+        d_x = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
+        d_j = datetime.now().strftime("%Y-%m-%d")
+        d_v = (datetime.now() + timedelta(days=1)).strftime("%Y-%m-%d")
+        d_s = (datetime.now() + timedelta(days=2)).strftime("%Y-%m-%d")
+        conn = database.get_connection()
+        conn.execute(
+            "INSERT OR IGNORE INTO usuarios (id, nombre, alias, rol) VALUES (?, ?, ?, ?)",
+            (95, "Atleta Cadena", "atleta_cadena_95", "atleta"),
+        )
+        cur_e1 = conn.execute(
+            "INSERT INTO entrenamientos (usuario_id, fecha, titulo, deporte, distancia_km, tiempo_total_s, tiempo_formateado, ritmo_medio_minkm, fit_hash) VALUES (?, ?, 'Rodaje', 'running', 16.3, 5117, '01:25:17', '5:13', 'cad_e1')",
+            (95, f"{d_m} 09:14:52"),
+        )
+        e1_id = cur_e1.lastrowid
+        conn.execute("INSERT INTO series_laps (entrenamiento_id, lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, tipo_intervalo) VALUES (?, 1, 16297.0, 5117.0, '01:25:17', '5:14', 'tramo')", (e1_id,))
+
+        cur_e2 = conn.execute(
+            "INSERT INTO entrenamientos (usuario_id, fecha, titulo, deporte, distancia_km, tiempo_total_s, tiempo_formateado, ritmo_medio_minkm, fit_hash) VALUES (?, ?, 'Series', 'running', 20.24, 5653, '01:34:13', '4:39', 'cad_e2')",
+            (95, f"{d_x} 18:36:03"),
+        )
+        e2_id = cur_e2.lastrowid
+        for li in range(1, 10):
+            rep = (li % 2 == 1)
+            conn.execute(
+                "INSERT INTO series_laps (entrenamiento_id, lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, tipo_intervalo) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (e2_id, li, 2000.0 if rep else 400.0, 480.0 if rep else 130.0, "08:00" if rep else "02:10", "4:00" if rep else "5:25", "serie" if rep else "recuperacion"),
+            )
+
+        cur_e3 = conn.execute(
+            "INSERT INTO entrenamientos (usuario_id, fecha, titulo, deporte, distancia_km, tiempo_total_s, tiempo_formateado, ritmo_medio_minkm, fit_hash) VALUES (?, ?, 'Rodaje', 'running', 15.12, 4671, '01:17:51', '5:08', 'cad_e3')",
+            (95, f"{d_j} 18:28:55"),
+        )
+        e3_id = cur_e3.lastrowid
+        conn.execute("INSERT INTO series_laps (entrenamiento_id, lap_numero, distancia_m, tiempo_s, tiempo_formateado, ritmo_minkm, tipo_intervalo) VALUES (?, 1, 15121.0, 4671.0, '01:17:51', '5:08', 'tramo')", (e3_id,))
+        conn.commit()
+        conn.close()
+
+        plan_cad = [
+            {"fecha": d_m, "dia_semana": "Martes", "descripcion": "5x2000 Rec 400m", "titulo_sugerido": "Series 5x2000 (Rec 400)", "es_descanso": False, "es_series": True},
+            {"fecha": d_x, "dia_semana": "Miércoles", "descripcion": "14kms @z1", "titulo_sugerido": "Rodaje 14 kms", "es_descanso": False, "es_series": False},
+            {"fecha": d_j, "dia_semana": "Jueves", "descripcion": "20x300 rec 100m", "titulo_sugerido": "Series 20x300", "es_descanso": False, "es_series": True},
+            {"fecha": d_v, "dia_semana": "Viernes", "descripcion": "Descanso", "titulo_sugerido": "Descanso", "es_descanso": True, "es_series": False},
+            {"fecha": d_s, "dia_semana": "Sábado", "descripcion": "12kms @z1", "titulo_sugerido": "Rodaje 12 kms", "es_descanso": False, "es_series": False},
+        ]
+        comp_cad = plan_entrenador.conciliar_plan_con_garmin(plan_cad, usuario_id=95)["comparativa"]
+        by_f_cad = {c["fecha"]: c for c in comp_cad}
+        assert by_f_cad[d_m]["garmin_entreno"]["id"] == e2_id, f"REGRESIÓN intercambio recíproco Martes: {by_f_cad[d_m]}"
+        assert by_f_cad[d_x]["garmin_entreno"]["id"] == e1_id, f"REGRESIÓN Miércoles robó Jueves en vez de -1: {by_f_cad[d_x]}"
+        assert by_f_cad[d_j]["garmin_entreno"] is None, f"REGRESIÓN Jueves 20x300 asignado a rodaje: {by_f_cad[d_j]}"
+        assert by_f_cad[d_s]["garmin_entreno"]["id"] == e3_id, f"REGRESIÓN Sábado no reclamó rodaje adelantado del Jueves: {by_f_cad[d_s]}"
+
+        cal_cad = plan_entrenador.organizar_calendario_semana(comp_cad)
+        assert sorted(c["titulo_sugerido"] for c in cal_cad) == sorted(c["titulo_sugerido"] for c in comp_cad), (
+            f"REGRESIÓN calendario perdió o duplicó una pauta: {[c['titulo_sugerido'] for c in cal_cad]}"
+        )
+        g_ids_cal = [c["garmin_entreno"]["id"] for c in cal_cad if c.get("garmin_entreno")]
+        assert len(g_ids_cal) == len(set(g_ids_cal)) == 3, f"REGRESIÓN entrenos duplicados en calendario: {g_ids_cal}"
+        by_f_cal = {c["fecha"]: c for c in cal_cad}
+        assert by_f_cal[d_m]["titulo_sugerido"] == "Rodaje 14 kms" and by_f_cal[d_x]["titulo_sugerido"] == "Series 5x2000 (Rec 400)"
+        assert by_f_cal[d_j]["titulo_sugerido"] == "Rodaje 12 kms" and by_f_cal[d_s]["titulo_sugerido"] == "Series 20x300"
     finally:
         database.DB_PATH = orig_db
         database.set_batch_sync(False)
