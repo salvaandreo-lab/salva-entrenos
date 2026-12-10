@@ -383,6 +383,11 @@ def test_08_coros_gzip_laps_y_series_miles():
         '5kms @z1\n10x400 rec 1’\n@Ritmo Carrera\n2kms z1'
     ) == "Series 10x400 (Rec 1’)"
     assert plan_entrenador.generar_titulo_amigable('“SAN SILVESTRE LA BRUJA”') == "SAN SILVESTRE LA BRUJA"
+    assert plan_entrenador.generar_titulo_amigable('8,20 km @Z1 con bloques de metrónomo') == "Rodaje 8.2k (Metrónomo)"
+    assert plan_entrenador.generar_titulo_amigable('2,5-3 km Z1 + 5x1.000m Subumbral Controlado Rec 90" (2x4\'00" + 2x3\'55" + 1x3\'50")') == "Series 5x1000m"
+    assert plan_entrenador.generar_titulo_amigable('6 km @Z1-Z2 + 3-4x10" Cuestas Cortas') == "Rodaje 6k + Cuestas"
+    assert plan_entrenador.generar_titulo_amigable('11-12 km @Z2 con 3x6\' Metrónomo 172 ppm') == "Rodaje 12k (Metrónomo)"
+    assert plan_entrenador.generar_titulo_amigable('🏁 5K CARRERA DE LA BRUJA (Alcantarilla — 18:30 h)') == "5K CARRERA DE LA BRUJA"
     src_db = _leer_archivo("database.py")
     assert "timeout=" in src_db and '"tiempo_s" in l' in src_app
 
