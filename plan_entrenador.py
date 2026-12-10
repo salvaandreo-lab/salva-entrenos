@@ -544,6 +544,21 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
                         if _hay_desajuste_estructural(p_adj, e_adj, laps_por_entreno.get(e_adj["id"], [])):
                             diferir_por_intercambio = True
                             break
+            elif es_descanso and _clasificar_estructura_real(e_real, laps_real) == "series":
+                # Si se hicieron series reales en un día de Descanso, comprobar si pertenecen a un día de series adyacente
+                f_dt = datetime.strptime(f_plan, "%Y-%m-%d")
+                for offset in (-1, 1, -2, 2):
+                    f_adj = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
+                    p_adj = plan_por_fecha.get(f_adj)
+                    if p_adj and not p_adj.get("es_descanso") and _es_plan_series_estructuradas(p_adj):
+                        cands_adj = mapa_reales.get(f_adj, [])
+                        if not cands_adj or _hay_desajuste_estructural(
+                            p_adj,
+                            max(cands_adj, key=lambda x: float(x.get("distancia_km") or 0.0)),
+                            laps_por_entreno.get(max(cands_adj, key=lambda x: float(x.get("distancia_km") or 0.0))["id"], []),
+                        ):
+                            diferir_por_intercambio = True
+                            break
 
             if diferir_por_intercambio:
                 posibles_diferidos.add(idx)
@@ -581,8 +596,58 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
         items_map[idx] = item
 
     # ==================== PASO 2: BUSCAR DESPLAZAMIENTOS E INTERCAMBIOS EN ENTRENOS LIBRES ====================
-    # Paso 2A: Primero emparejar desplazamientos estructuralmente compatibles (±1/±2 días, y ±3 si hubo intercambio diferido)
-    for ronda_offsets in ((1, -1, 2, -2), (3, -3)):
+    # Paso 2A-0: Resolver primero pares de intercambio recíproco (A tiene entreno de B y B tiene entreno de A)
+    idx_por_fecha = {p["fecha"]: idx for idx, p in enumerate(plan_dias) if p.get("fecha")}
+    for dist_swap in (1, 2, 3):
+        for idx_a, p_a in enumerate(plan_dias):
+            item_a = items_map[idx_a]
+            f_a = p_a.get("fecha")
+            if not f_a or p_a["es_descanso"] or item_a["garmin_entreno"] is not None:
+                continue
+            f_b = (datetime.strptime(f_a, "%Y-%m-%d") + timedelta(days=dist_swap)).strftime("%Y-%m-%d")
+            idx_b = idx_por_fecha.get(f_b)
+            if idx_b is None:
+                continue
+            p_b = plan_dias[idx_b]
+            item_b = items_map[idx_b]
+            if p_b["es_descanso"] or item_b["garmin_entreno"] is not None:
+                continue
+            libres_a = [c for c in mapa_reales.get(f_a, []) if c["id"] not in ids_reales_asignados]
+            libres_b = [c for c in mapa_reales.get(f_b, []) if c["id"] not in ids_reales_asignados]
+            if not libres_a or not libres_b:
+                continue
+            cand_para_b = next((c for c in libres_a if not _hay_desajuste_estructural(p_b, c, laps_por_entreno.get(c["id"], []))), None)
+            cand_para_a = next((c for c in libres_b if not _hay_desajuste_estructural(p_a, c, laps_por_entreno.get(c["id"], []))), None)
+            if cand_para_a and cand_para_b and cand_para_a["id"] != cand_para_b["id"]:
+                item_a["garmin_entreno"] = cand_para_a
+                item_a["diferencia_dias"] = dist_swap
+                item_a["estado"] = f"🔄 Movido (+{dist_swap} días)"
+                ids_reales_asignados.add(cand_para_a["id"])
+
+                item_b["garmin_entreno"] = cand_para_b
+                item_b["diferencia_dias"] = -dist_swap
+                item_b["estado"] = f"🔄 Movido (-{dist_swap} días)"
+                ids_reales_asignados.add(cand_para_b["id"])
+
+                preguntas_discrepancias.append({
+                    "tipo": "entreno_movido",
+                    "plan_fecha": f_a,
+                    "real_fecha": f_b,
+                    "entreno_id": cand_para_a["id"],
+                    "plan_desc": p_a["titulo_sugerido"],
+                    "mensaje": f"¿El entrenamiento del {p_a['dia_semana']} {f_a} (*{p_a['titulo_sugerido']}*) lo realizaste el día {f_b}? En tu Garmin aparece ese día una sesión de {cand_para_a['distancia_km']} km (*{cand_para_a['titulo']}*)."
+                })
+                preguntas_discrepancias.append({
+                    "tipo": "entreno_movido",
+                    "plan_fecha": f_b,
+                    "real_fecha": f_a,
+                    "entreno_id": cand_para_b["id"],
+                    "plan_desc": p_b["titulo_sugerido"],
+                    "mensaje": f"¿El entrenamiento del {p_b['dia_semana']} {f_b} (*{p_b['titulo_sugerido']}*) lo realizaste el día {f_a}? En tu Garmin aparece ese día una sesión de {cand_para_b['distancia_km']} km (*{cand_para_b['titulo']}*)."
+                })
+
+    # Paso 2A-1/2: Emparejar desplazamientos unidireccionales compatibles (-1/+1/-2/+2 antes que -3/+3)
+    for ronda_offsets in ((-1, 1, -2, 2), (-3, 3)):
         for idx, p in enumerate(plan_dias):
             f_plan = p["fecha"]
             item = items_map[idx]
@@ -597,7 +662,7 @@ def conciliar_plan_con_garmin(plan_dias: List[Dict[str, Any]], usuario_id: int =
                 f_cand = (f_dt + timedelta(days=offset)).strftime("%Y-%m-%d")
                 if f_plan >= hoy_str and f_cand > hoy_str:
                     continue
-                if ronda_offsets == (3, -3) and idx not in posibles_diferidos and not any(
+                if ronda_offsets == (-3, 3) and idx not in posibles_diferidos and not any(
                     _hay_desajuste_estructural(plan_por_fecha.get(f_cand, {}), c, laps_por_entreno.get(c["id"], []))
                     for c in mapa_reales.get(f_cand, [])
                     if c["id"] not in ids_reales_asignados and f_cand in plan_por_fecha
@@ -776,8 +841,19 @@ def organizar_calendario_semana(comparativa: List[Dict[str, Any]]) -> List[Dict[
         base["diferencia_dias"] = 0
         base["nota_cambio"] = f"Del {origen_item.get('dia_semana', '')} ({str(origen_item.get('fecha', ''))[5:]})"
         if con_entreno:
-            base["garmin_entreno"] = src_item.get("garmin_entreno")
-            base["estado"] = "✅ Cumplido (Cambio de día)"
+            g_src = src_item.get("garmin_entreno")
+            base["garmin_entreno"] = g_src
+            f_real_g = str((g_src or {}).get("fecha", ""))[:10]
+            if f_real_g == f_slot:
+                base["estado"] = "✅ Cumplido (Cambio de día)"
+                base["diferencia_dias"] = 0
+            else:
+                try:
+                    diff_d = (datetime.strptime(f_real_g, "%Y-%m-%d") - datetime.strptime(f_slot, "%Y-%m-%d")).days
+                except Exception:
+                    diff_d = src_item.get("diferencia_dias", 0)
+                base["diferencia_dias"] = diff_d
+                base["estado"] = f"🔄 Movido ({'+' if diff_d > 0 else ''}{diff_d} días)" if diff_d else "✅ Cumplido (Cambio de día)"
         else:
             base["garmin_entreno"] = None
             if base["es_descanso"]:
@@ -795,13 +871,17 @@ def organizar_calendario_semana(comparativa: List[Dict[str, Any]]) -> List[Dict[
                 else:
                     base["estado"] = "❌ No registrado en Garmin"
 
-    reverse_moves = {dst: src for src, dst in moves.items()}
+    slots = list(range(len(orig)))
     for idx_src, idx_dst in moves.items():
-        _asignar_slot(idx_dst, orig[idx_src], True, orig[idx_src])
+        pos_src = slots.index(idx_src)
+        if pos_src != idx_dst:
+            slots[pos_src], slots[idx_dst] = slots[idx_dst], slots[pos_src]
 
-    for idx_src, idx_dst in moves.items():
-        if idx_src not in reverse_moves and idx_dst not in moves:
-            _asignar_slot(idx_src, orig[idx_dst], False, orig[idx_dst])
+    for slot_idx, src_idx in enumerate(slots):
+        if src_idx == slot_idx:
+            continue
+        src_item = orig[src_idx]
+        _asignar_slot(slot_idx, src_item, isinstance(src_item.get("garmin_entreno"), dict), src_item)
 
     return out
 
